@@ -52,6 +52,8 @@ jobs:
   verify:
     name: Verify (${{ inputs.service }})
     runs-on: ubuntu-latest
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -82,7 +84,7 @@ jobs:
           report-path: reports/trivy-deps-${{ inputs.service }}.sarif
 
       - name: SonarQube scan and Quality Gate
-        if: ${{ inputs.sonar-enabled && secrets.SONAR_TOKEN != '' }}
+        if: ${{ inputs.sonar-enabled && env.SONAR_TOKEN != '' }}
         uses: aaboelala/ci-cd-component/.github/actions/sonarqube-scan@01380bf15cc77c486d67c4386e522d80e4995e1e # main
         with:
           sonar-token: ${{ secrets.SONAR_TOKEN }}

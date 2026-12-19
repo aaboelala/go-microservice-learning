@@ -411,11 +411,56 @@ class WorkflowSecurityAndContractTests(unittest.TestCase):
             doc = yaml.safe_load(raw)
             on_block = doc.get("on", doc.get(True))
             self.assertNotIn("pull_request_target", on_block, path.name)
+            is_reusable = "workflow_call" in on_block
+            declared_inputs = (
+                set((on_block.get("workflow_call") or {}).get("inputs", {}).keys())
+                if is_reusable
+                else set()
+            )
+            declared_secrets = (
+                set((on_block.get("workflow_call") or {}).get("secrets", {}).keys())
+                if is_reusable
+                else set()
+            )
+
+            # Workflow-level env must never expose secrets globally
+            for env_key, env_val in (doc.get("env") or {}).items():
+                self.assertNotIn("secrets.", str(env_val), f"{path.name}: workflow env.{env_key}")
 
             for job_id, job in doc.get("jobs", {}).items():
+                job_if = str(job.get("if", ""))
+                for bad_ctx in ("secrets.", "steps.", "env."):
+                    self.assertNotIn(
+                        bad_ctx, job_if, f"{path.name}:{job_id} uses {bad_ctx} in job if:"
+                    )
+                if is_reusable:
+                    job_blob = str({k: v for k, v in job.items() if k != "steps"})
+                    for inp in re.findall(r"inputs\.([a-zA-Z0-9_-]+)", job_blob):
+                        self.assertIn(inp, declared_inputs, f"{path.name}:{job_id}: unknown inputs.{inp}")
                 if "uses" in job and not job["uses"].startswith("./"):
                     self.assertRegex(job["uses"], sha_pin, f"{path.name}:{job_id}")
                 for step in job.get("steps", []):
+                    step_if = str(step.get("if", ""))
+                    self.assertNotIn(
+                        "secrets.",
+                        step_if,
+                        f"{path.name}:{job_id}:{step.get('name', 'unnamed')} uses secrets in step if:",
+                    )
+                    if is_reusable:
+                        step_blob = str(step)
+                        for inp in re.findall(r"inputs\.([a-zA-Z0-9_-]+)", step_blob):
+                            self.assertIn(
+                                inp,
+                                declared_inputs,
+                                f"{path.name}:{job_id}:{step.get('name', 'unnamed')}: unknown inputs.{inp}",
+                            )
+                        for sec in re.findall(r"secrets\.([a-zA-Z0-9_-]+)", step_blob):
+                            if sec != "GITHUB_TOKEN":
+                                self.assertIn(
+                                    sec,
+                                    declared_secrets,
+                                    f"{path.name}:{job_id}:{step.get('name', 'unnamed')}: undeclared secrets.{sec}",
+                                )
                     if "uses" in step and not step["uses"].startswith("./"):
                         self.assertRegex(step["uses"], sha_pin, f"{path.name}:{job_id}")
 

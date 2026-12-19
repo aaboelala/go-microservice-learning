@@ -164,7 +164,7 @@ jobs:
           IMAGE_NAME: ${{ steps.publish.outputs.image-name }}
           IMAGE_DIGEST: ${{ steps.publish.outputs.image-digest }}
           PRIMARY_TAG: ${{ steps.meta.outputs.primary-tag }}
-          ARTIFACT_ACTION: ${{ inputs.artifact_action }}
+          ARTIFACT_ACTION: ${{ inputs.artifact-action }}
           COMMIT_SHA: ${{ github.sha }}
           RUN_ID: ${{ github.run_id }}
           REF_NAME: ${{ github.ref_name }}
