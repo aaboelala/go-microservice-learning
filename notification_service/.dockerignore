@@ -1,0 +1,40 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Host Python virtual environment & caches
+bin/
+lib/
+lib64/
+include/
+pyvenv.cfg
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.coverage
+
+# Local SQLite databases
+*.sqlite3
+*.sqlite3-journal
+*.db
+
+# Tests & docs (not needed in runtime image)
+pytest.ini
+notifications/tests/
+notifications/tests.py
+docs/
+README.md
+*.postman_collection.json
+
+# VCS, IDE, OS
+.git
+.gitignore
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

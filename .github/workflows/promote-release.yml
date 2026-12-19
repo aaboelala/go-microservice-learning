@@ -1,0 +1,119 @@
+name: Reusable - Promote Approved Image Digest (No Rebuild)
+
+on:
+  workflow_call:
+    inputs:
+      artifact-action:
+        description: "promote_release_digest or promote_version_tag"
+        required: true
+        type: string
+      release-version:
+        description: "SemVer version without 'v' prefix (e.g., 1.2.0)"
+        required: true
+        type: string
+      required-services-json:
+        description: "JSON array of service IDs to promote"
+        required: true
+        type: string
+      source-commit-sha:
+        description: "Exact commit SHA whose tested manifest digests must be promoted"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+  actions: read
+
+jobs:
+  resolve:
+    name: Resolve Verified Immutable Digests
+    if: >-
+      (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' && startsWith(github.event.pull_request.head.ref, 'release/'))
+      || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))
+    runs-on: ubuntu-latest
+    environment: production
+    outputs:
+      promotions: ${{ steps.resolve.outputs.promotions }}
+    steps:
+      - name: Checkout scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve immutable digests from successful build manifests (fail closed)
+        id: resolve
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          SOURCE_COMMIT_SHA: ${{ inputs.source-commit-sha }}
+          REQUIRED_SERVICES_JSON: ${{ inputs.required-services-json }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
+          ARTIFACT_ACTION: ${{ inputs.artifact-action }}
+        run: |
+          set -euo pipefail
+          if [[ "$ARTIFACT_ACTION" == "promote_release_digest" ]]; then
+            allowed="publish_rc_images"
+          elif [[ "$ARTIFACT_ACTION" == "promote_version_tag" ]]; then
+            allowed="publish_rc_images,build_and_publish_hotfix"
+          else
+            echo "::error::Unsupported artifact-action '$ARTIFACT_ACTION' for promote-release."
+            exit 1
+          fi
+          python3 .github/scripts/resolve-release-manifest.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --head-sha "$SOURCE_COMMIT_SHA" \
+            --required-services-json "$REQUIRED_SERVICES_JSON" \
+            --allowed-actions "$allowed" \
+            --release-version "$RELEASE_VERSION"
+
+  promote:
+    name: Promote (${{ matrix.item.service }})
+    needs: resolve
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        item: ${{ fromJSON(needs.resolve.outputs.promotions) }}
+    steps:
+      - name: Promote existing immutable digest with crane (NO REBUILD)
+        id: promote
+        uses: aaboelala/ci-cd-component/.github/actions/image-promote@01380bf15cc77c486d67c4386e522d80e4995e1e # main
+        with:
+          source-image: ${{ matrix.item.source_image }}
+          target-images: ${{ matrix.item.target_images }}
+          source-registry: ghcr.io
+          source-username: ${{ github.actor }}
+          source-token: ${{ secrets.GITHUB_TOKEN }}
+          target-registry: ghcr.io
+          target-username: ${{ github.actor }}
+          target-token: ${{ secrets.GITHUB_TOKEN }}
+          verify-digest: "true"
+          dry-run: "false"
+
+      - name: Write production promotion record
+        shell: bash
+        env:
+          SERVICE: ${{ matrix.item.service }}
+          SOURCE_IMAGE: ${{ matrix.item.source_image }}
+          SOURCE_COMMIT: ${{ matrix.item.source_commit }}
+          SOURCE_DIGEST: ${{ steps.promote.outputs.source-digest }}
+          PROMOTED_IMAGES: ${{ steps.promote.outputs.promoted-images }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Promoted Production Image (\`${SERVICE}\`)"
+            echo "- Release version: \`${RELEASE_VERSION}\`"
+            echo "- Source commit: \`${SOURCE_COMMIT}\`"
+            echo "- Verified source digest: \`${SOURCE_DIGEST}\`"
+            echo "- Source ref: \`${SOURCE_IMAGE}\`"
+            echo "- Promoted targets:"
+            while IFS= read -r line; do
+              [[ -n "$line" ]] && echo "  - \`${line}\`"
+            done <<< "$PROMOTED_IMAGES"
+          } >> "$GITHUB_STEP_SUMMARY"

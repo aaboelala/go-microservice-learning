@@ -1,0 +1,115 @@
+name: Reusable - Integration Tests
+
+on:
+  workflow_call:
+    inputs:
+      suite:
+        description: "Integration suite name (product-order-integration or order-notification-integration)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  product-order-integration:
+    name: Integration (product-order-integration)
+    if: ${{ inputs.suite == 'product-order-integration' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify Product gRPC proto/stub sync
+        run: python3 .github/scripts/check-proto-sync.py --root .
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: order_service/go.mod
+          cache: true
+          cache-dependency-path: |
+            product_service/go.sum
+            order_service/go.sum
+
+      - name: Run Product service gRPC and REST tests
+        working-directory: product_service
+        run: go test -race -v ./...
+
+      - name: Run Order service client, service, repository, and handler tests
+        working-directory: order_service
+        run: go test -race -v ./internal/client/... ./internal/service/... ./internal/repository/... ./internal/api/rest/handler/...
+
+  order-notification-integration:
+    name: Integration (order-notification-integration)
+    if: ${{ inputs.suite == 'order-notification-integration' }}
+    runs-on: ubuntu-latest
+    services:
+      rabbitmq:
+        image: rabbitmq:3.13-alpine
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify Order <-> Notification event contract parity
+        run: python3 .github/scripts/check-event-contract.py --root .
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: order_service/go.mod
+          cache: true
+          cache-dependency-path: order_service/go.sum
+
+      - name: Run Order outbox, RabbitMQ publisher, and order service tests
+        working-directory: order_service
+        run: go test -race -v ./internal/events/... ./internal/messaging/... ./internal/service/...
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            notification_service/requirements.txt
+            notification_service/requirements-dev.txt
+
+      - name: Install Notification dependencies and run Django test suite
+        working-directory: notification_service
+        env:
+          RABBITMQ_URL: amqp://guest:guest@localhost:5672/
+          JWT_SECRET_KEY: ci-test-secret-key-at-least-32-bytes-long
+          JWT_ALGORITHM: HS256
+        run: |
+          python -m pip install -r requirements.txt -r requirements-dev.txt
+          pytest -v
+
+      - name: Smoke test Notification consumer RabbitMQ topology declaration
+        working-directory: notification_service
+        env:
+          RABBITMQ_URL: amqp://guest:guest@localhost:5672/
+          JWT_SECRET_KEY: ci-test-secret-key-at-least-32-bytes-long
+          JWT_ALGORITHM: HS256
+          SECRET_KEY: ci-django-secret
+        run: |
+          python - <<'PY'
+          import os, django
+          os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+          django.setup()
+          from notifications.consumers.order_consumer import OrderEventConsumer
+          consumer = OrderEventConsumer()
+          consumer.connect()
+          consumer.stop()
+          print("OK: Notification consumer declared DLX/DLQ, exchange, queue, and bindings on live RabbitMQ.")
+          PY

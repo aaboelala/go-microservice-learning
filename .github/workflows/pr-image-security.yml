@@ -1,0 +1,67 @@
+name: Reusable - PR Local Image Build and Scan
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: "Service ID (user, product, order, notification)"
+        required: true
+        type: string
+      context:
+        description: "Docker build context directory"
+        required: true
+        type: string
+      dockerfile:
+        description: "Path to Dockerfile"
+        required: true
+        type: string
+      trivy-severity:
+        description: "Trivy vulnerability severities to fail on"
+        required: false
+        type: string
+        default: "HIGH,CRITICAL"
+      ignore-unfixed:
+        description: "Ignore unfixed vulnerabilities ('true' or 'false')"
+        required: false
+        type: string
+        default: "false"
+
+permissions:
+  contents: read
+
+jobs:
+  local-build-and-scan:
+    name: PR Image Scan (${{ inputs.service }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # PR validation NEVER pushes images and NEVER receives registry-write credentials.
+      # trivy-image-scan with build-image=true builds locally with Buildx (push=false, load=true),
+      # scans the resulting image for OS + library vulnerabilities, and deletes the temporary image.
+      - name: Build locally and scan image with Trivy (NO PUSH)
+        id: scan
+        uses: aaboelala/ci-cd-component/.github/actions/trivy-image-scan@01380bf15cc77c486d67c4386e522d80e4995e1e # main
+        with:
+          build-image: "true"
+          context: ${{ inputs.context }}
+          dockerfile: ${{ inputs.dockerfile }}
+          buildkit-cache-enabled: "false"
+          platform: linux/amd64
+          severity: ${{ inputs.trivy-severity }}
+          exit-code: "1"
+          ignore-unfixed: ${{ inputs.ignore-unfixed }}
+          report-format: sarif
+          report-path: reports/trivy-image-${{ inputs.service }}.sarif
+
+      - name: Upload image scan report
+        if: ${{ always() && steps.scan.outputs.report-path != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: trivy-image-${{ inputs.service }}-${{ github.run_id }}
+          path: ${{ steps.scan.outputs.report-path }}
+          retention-days: 14
+          if-no-files-found: ignore

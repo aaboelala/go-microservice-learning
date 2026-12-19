@@ -1,0 +1,222 @@
+name: Reusable - Build, Scan, and Publish to GHCR
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: "Service ID (user, product, order, notification)"
+        required: true
+        type: string
+      context:
+        description: "Docker build context directory"
+        required: true
+        type: string
+      dockerfile:
+        description: "Path to Dockerfile"
+        required: true
+        type: string
+      image-basename:
+        description: "Lowercase repository image name (e.g., order-service)"
+        required: true
+        type: string
+      artifact-action:
+        description: "publish_dev_images | publish_rc_images | build_and_publish_hotfix"
+        required: true
+        type: string
+      release-version:
+        description: "SemVer version without 'v' prefix when artifact-action is publish_rc_images"
+        required: false
+        type: string
+        default: ""
+      environment-name:
+        description: "GitHub Environment name for deployment protection"
+        required: true
+        type: string
+      trivy-severity:
+        description: "Trivy vulnerability severities to fail on"
+        required: false
+        type: string
+        default: "HIGH,CRITICAL"
+      ignore-unfixed:
+        description: "Ignore unfixed vulnerabilities ('true' or 'false')"
+        required: false
+        type: string
+        default: "false"
+      buildkit-cache-enabled:
+        description: "Enable BuildKit registry layer cache import"
+        required: false
+        type: string
+        default: "false"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-scan-publish:
+    name: Build & Publish (${{ inputs.service }})
+    # Defense-in-depth: independently enforce trusted event/ref boundaries inside the
+    # privileged publishing workflow so it can never publish from an untrusted PR run.
+    if: >-
+      (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/release/')))
+      || (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' && startsWith(github.event.pull_request.head.ref, 'hotfix/'))
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment-name }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout trusted ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compute lowercase GHCR image name and immutable tags
+        id: meta
+        shell: bash
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          IMAGE_BASENAME: ${{ inputs.image-basename }}
+          ARTIFACT_ACTION: ${{ inputs.artifact-action }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          owner_lc="${REPO_OWNER,,}"
+          image_name="ghcr.io/${owner_lc}/${IMAGE_BASENAME}"
+          cache_ref="ghcr.io/${owner_lc}/${IMAGE_BASENAME}-cache:buildcache"
+          short_sha="${COMMIT_SHA:0:12}"
+
+          case "$ARTIFACT_ACTION" in
+            publish_dev_images)
+              tags="type=raw,value=dev-${short_sha}"
+              primary_tag="dev-${short_sha}"
+              ;;
+            publish_rc_images)
+              if [[ -z "$RELEASE_VERSION" ]]; then
+                echo "::error::release-version is required for publish_rc_images."
+                exit 1
+              fi
+              tags="type=raw,value=rc-${RELEASE_VERSION}-${short_sha}"
+              primary_tag="rc-${RELEASE_VERSION}-${short_sha}"
+              ;;
+            build_and_publish_hotfix)
+              tags="$(printf 'type=raw,value=hotfix-%s\ntype=raw,value=prod-%s' "$short_sha" "$short_sha")"
+              primary_tag="hotfix-${short_sha}"
+              ;;
+            *)
+              echo "::error::Unsupported artifact-action '$ARTIFACT_ACTION' for build-publish."
+              exit 1
+              ;;
+          esac
+
+          echo "image-name=${image_name}" >> "$GITHUB_OUTPUT"
+          echo "cache-ref=${cache_ref}" >> "$GITHUB_OUTPUT"
+          echo "primary-tag=${primary_tag}" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "$tags"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      # Security gate: scan locally BEFORE pushing so a failed vulnerability scan
+      # never publishes an unapproved image tag to GHCR.
+      - name: Pre-publish Trivy image scan gate (local build, no push)
+        id: scan
+        uses: aaboelala/ci-cd-component/.github/actions/trivy-image-scan@01380bf15cc77c486d67c4386e522d80e4995e1e # main
+        with:
+          build-image: "true"
+          context: ${{ inputs.context }}
+          dockerfile: ${{ inputs.dockerfile }}
+          buildkit-cache-enabled: ${{ inputs.buildkit-cache-enabled }}
+          cache-ref: ${{ inputs.buildkit-cache-enabled == 'true' && steps.meta.outputs.cache-ref || '' }}
+          registry-username: ${{ inputs.buildkit-cache-enabled == 'true' && github.actor || '' }}
+          registry-token: ${{ inputs.buildkit-cache-enabled == 'true' && secrets.GITHUB_TOKEN || '' }}
+          platform: linux/amd64
+          severity: ${{ inputs.trivy-severity }}
+          exit-code: "1"
+          ignore-unfixed: ${{ inputs.ignore-unfixed }}
+          report-format: sarif
+          report-path: reports/trivy-image-${{ inputs.service }}.sarif
+
+      - name: Build and push immutable image to GHCR (with SBOM and provenance)
+        id: publish
+        uses: aaboelala/ci-cd-component/.github/actions/docker-buildx-push@01380bf15cc77c486d67c4386e522d80e4995e1e # main
+        with:
+          image-name: ${{ steps.meta.outputs.image-name }}
+          context: ${{ inputs.context }}
+          dockerfile: ${{ inputs.dockerfile }}
+          push: "true"
+          registry: ghcr.io
+          registry-username: ${{ github.actor }}
+          registry-token: ${{ secrets.GITHUB_TOKEN }}
+          platforms: linux/amd64
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-enabled: ${{ inputs.buildkit-cache-enabled }}
+          cache-ref: ${{ inputs.buildkit-cache-enabled == 'true' && steps.meta.outputs.cache-ref || '' }}
+          sbom: "true"
+          provenance: "mode=max"
+
+      - name: Write immutable image manifest JSON
+        shell: bash
+        env:
+          SERVICE: ${{ inputs.service }}
+          IMAGE_NAME: ${{ steps.publish.outputs.image-name }}
+          IMAGE_DIGEST: ${{ steps.publish.outputs.image-digest }}
+          PRIMARY_TAG: ${{ steps.meta.outputs.primary-tag }}
+          ARTIFACT_ACTION: ${{ inputs.artifact_action }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid or missing image digest from docker-buildx-push: '$IMAGE_DIGEST'."
+            exit 1
+          fi
+          mkdir -p manifests
+          python3 - <<'PY'
+          import json, os
+          manifest = {
+              "schema_version": 1,
+              "commit_sha": os.environ["COMMIT_SHA"],
+              "ref_name": os.environ["REF_NAME"],
+              "artifact_action": os.environ["ARTIFACT_ACTION"],
+              "workflow_run_id": os.environ["RUN_ID"],
+              "images": [
+                  {
+                      "service": os.environ["SERVICE"],
+                      "image": os.environ["IMAGE_NAME"],
+                      "tag": os.environ["PRIMARY_TAG"],
+                      "digest": os.environ["IMAGE_DIGEST"],
+                      "scan_status": "passed",
+                  }
+              ],
+          }
+          out_path = f"manifests/manifest-{os.environ['SERVICE']}.json"
+          with open(out_path, "w", encoding="utf-8") as handle:
+              json.dump(manifest, handle, indent=2)
+          print(json.dumps(manifest, indent=2))
+          PY
+          {
+            echo "### Published Image (\`${SERVICE}\`)"
+            echo "- Reference: \`${IMAGE_NAME}:${PRIMARY_TAG}\`"
+            echo "- Immutable Digest: \`${IMAGE_NAME}@${IMAGE_DIGEST}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload immutable image manifest artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: image-manifest-${{ inputs.service }}-${{ github.sha }}
+          path: manifests/manifest-${{ inputs.service }}.json
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload image scan report
+        if: ${{ always() && steps.scan.outputs.report-path != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: trivy-image-publish-${{ inputs.service }}-${{ github.run_id }}
+          path: ${{ steps.scan.outputs.report-path }}
+          retention-days: 30
+          if-no-files-found: ignore

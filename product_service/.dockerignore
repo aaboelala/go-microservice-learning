@@ -1,0 +1,23 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Local host binaries & test clients
+bin/
+cmd/
+
+# Tests & docs (not needed in image)
+*_test.go
+docs/
+README.md
+Makefile
+*.postman_collection.json
+
+# VCS, IDE, OS
+.git
+.gitignore
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

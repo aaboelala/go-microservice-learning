@@ -1,0 +1,102 @@
+name: Reusable - Go Service CI
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: "Service key from dependency-graph.json (user, product, order)"
+        required: true
+        type: string
+      working-directory:
+        description: "Directory containing go.mod relative to repo root"
+        required: true
+        type: string
+      run-format-check:
+        description: "Run gofmt -l check"
+        required: false
+        type: boolean
+        default: true
+      race-enabled:
+        description: "Enable Go race detector (-race)"
+        required: false
+        type: boolean
+        default: true
+      run-linter:
+        description: "Run golangci-lint"
+        required: false
+        type: boolean
+        default: false
+      trivy-severity:
+        description: "Trivy dependency vulnerability severities"
+        required: false
+        type: string
+        default: "HIGH,CRITICAL"
+      sonar-enabled:
+        description: "Run SonarQube analysis when SONAR_TOKEN is configured"
+        required: false
+        type: boolean
+        default: false
+      sonar-host-url:
+        description: "SonarQube Server or SonarCloud URL"
+        required: false
+        type: string
+        default: "https://sonarcloud.io"
+    secrets:
+      SONAR_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (${{ inputs.service }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Go verify (format, vet, test, coverage)
+        id: go_verify
+        uses: aaboelala/ci-cd-component/.github/actions/go-verify@01380bf15cc77c486d67c4386e522d80e4995e1e # main
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          run-format-check: ${{ inputs.run-format-check }}
+          run-vet: "true"
+          run-tests: "true"
+          race-enabled: ${{ inputs.race-enabled }}
+          run-linter: ${{ inputs.run-linter }}
+          coverage-enabled: "true"
+          coverage-file: coverage.out
+
+      - name: Trivy dependency scan (SCA)
+        id: trivy_deps
+        uses: aaboelala/ci-cd-component/.github/actions/trivy-dependency-scan@01380bf15cc77c486d67c4386e522d80e4995e1e # main
+        with:
+          scan-directory: ${{ inputs.working-directory }}
+          severity: ${{ inputs.trivy-severity }}
+          exit-code: "1"
+          report-format: sarif
+          report-path: reports/trivy-deps-${{ inputs.service }}.sarif
+
+      - name: SonarQube scan and Quality Gate
+        if: ${{ inputs.sonar-enabled && secrets.SONAR_TOKEN != '' }}
+        uses: aaboelala/ci-cd-component/.github/actions/sonarqube-scan@01380bf15cc77c486d67c4386e522d80e4995e1e # main
+        with:
+          sonar-token: ${{ secrets.SONAR_TOKEN }}
+          sonar-host-url: ${{ inputs.sonar-host-url }}
+          project-base-dir: ${{ inputs.working-directory }}
+          sonar-args: >-
+            -Dsonar.go.coverage.reportPaths=coverage.out
+          quality-gate-wait: "true"
+
+      - name: Upload dependency scan report
+        if: ${{ always() && steps.trivy_deps.outputs.report-path != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: trivy-deps-${{ inputs.service }}-${{ github.run_id }}
+          path: ${{ steps.trivy_deps.outputs.report-path }}
+          retention-days: 14
+          if-no-files-found: ignore

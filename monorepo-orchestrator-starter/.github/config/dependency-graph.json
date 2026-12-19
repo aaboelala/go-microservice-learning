@@ -1,0 +1,206 @@
+{
+  "version": 1,
+  "description": "Dependency impact and branch policy for the go-microservice-learning monorepo.",
+  "service_order": [
+    "user",
+    "product",
+    "order",
+    "notification"
+  ],
+  "services": {
+    "user": {
+      "display_name": "User Service",
+      "paths": [
+        "user_service/**"
+      ]
+    },
+    "product": {
+      "display_name": "Product Service",
+      "paths": [
+        "product_service/**"
+      ]
+    },
+    "order": {
+      "display_name": "Order Service",
+      "paths": [
+        "order_service/**"
+      ]
+    },
+    "notification": {
+      "display_name": "Notification Service",
+      "paths": [
+        "notification_service/**"
+      ]
+    }
+  },
+  "contracts": [
+    {
+      "name": "product-order-grpc",
+      "description": "The Product gRPC contract is consumed by Order. The repository currently keeps the proto contract under both service trees.",
+      "paths": [
+        "product_service/proto/product/v1/**",
+        "order_service/proto/product/v1/**"
+      ],
+      "validation_services": [
+        "product",
+        "order"
+      ],
+      "image_services": [
+        "product",
+        "order"
+      ],
+      "integration_tests": [
+        "product-order-integration"
+      ]
+    },
+    {
+      "name": "order-notification-events",
+      "description": "Order publishes events consumed by Notification. Changes to event envelope/payload schemas or the RabbitMQ publisher (exchange, durability, message headers/properties) require contract and integration validation of both sides while rebuilding Order only.",
+      "paths": [
+        "order_service/internal/events/**",
+        "order_service/internal/messaging/rabbitmq/publisher.go"
+      ],
+      "validation_services": [
+        "order",
+        "notification"
+      ],
+      "image_services": [
+        "order"
+      ],
+      "integration_tests": [
+        "order-notification-integration"
+      ]
+    }
+  ],
+  "global_rules": [
+    {
+      "name": "ci-orchestrator-configuration",
+      "description": "Changes to workflow, detector, or dependency-graph logic require validation of every service. They do not by themselves require rebuilding runtime images.",
+      "paths": [
+        ".github/**"
+      ],
+      "validation_services": "all",
+      "image_services": []
+    },
+    {
+      "name": "shared-go-workspace",
+      "description": "A root Go workspace or root Go module affects all Go services.",
+      "paths": [
+        "go.work",
+        "go.work.sum",
+        "go.mod",
+        "go.sum"
+      ],
+      "validation_services": [
+        "user",
+        "product",
+        "order"
+      ],
+      "image_services": [
+        "user",
+        "product",
+        "order"
+      ]
+    },
+    {
+      "name": "shared-python-tooling",
+      "description": "Root Python tooling configuration affects the Django Notification Service.",
+      "paths": [
+        "pyproject.toml",
+        "ruff.toml",
+        ".ruff.toml"
+      ],
+      "validation_services": [
+        "notification"
+      ],
+      "image_services": [
+        "notification"
+      ]
+    }
+  ],
+  "ignored_paths": [
+    "README.md",
+    "**/README.md",
+    "*.md",
+    "**/*.md",
+    "docs/**",
+    "**/docs/**"
+  ],
+  "fallback": {
+    "unknown_path": "all",
+    "diff_error": "all"
+  },
+  "pull_request_targets": {
+    "feature": [
+      "develop"
+    ],
+    "bugfix": [
+      "develop",
+      "release/*"
+    ],
+    "release": [
+      "main",
+      "develop"
+    ],
+    "hotfix": [
+      "main",
+      "develop",
+      "release/*"
+    ]
+  },
+  "dependencies": [
+    {
+      "name": "product-runtime-consumed-by-order",
+      "description": "Order calls Product over gRPC. Product implementation changes require Order validation/integration tests, but only Product runtime code needs a new image unless the shared proto contract changes.",
+      "paths": [
+        "product_service/**"
+      ],
+      "validation_services": [
+        "product",
+        "order"
+      ],
+      "integration_tests": [
+        "product-order-integration"
+      ],
+      "image_services": [
+        "product"
+      ]
+    },
+    {
+      "name": "order-messaging-runtime-consumed-by-notification",
+      "description": "Changes to Order RabbitMQ connection management, outbox dispatcher, or other internal messaging code require Order + Notification integration tests (without triggering schema contract tests) and rebuild Order only.",
+      "paths": [
+        "order_service/internal/messaging/**"
+      ],
+      "validation_services": [
+        "order",
+        "notification"
+      ],
+      "integration_tests": [
+        "order-notification-integration"
+      ],
+      "image_services": [
+        "order"
+      ]
+    },
+    {
+      "name": "notification-consumes-order-events",
+      "description": "Changes to the Notification event consumer, event processing services, or RabbitMQ topology settings require checking compatibility with the Order event producer.",
+      "paths": [
+        "notification_service/notifications/consumers/**",
+        "notification_service/notifications/services.py",
+        "notification_service/config/settings.py"
+      ],
+      "validation_services": [
+        "order",
+        "notification"
+      ],
+      "integration_tests": [
+        "order-notification-integration"
+      ],
+      "image_services": [
+        "notification"
+      ]
+    }
+  ]
+}

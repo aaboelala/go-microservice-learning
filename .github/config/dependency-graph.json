@@ -1,0 +1,225 @@
+{
+  "version": 1,
+  "description": "Data-driven dependency impact graph and GitFlow policy for go-microservice-learning.",
+  "service_order": [
+    "user",
+    "product",
+    "order",
+    "notification"
+  ],
+  "services": {
+    "user": {
+      "display_name": "User Service",
+      "runtime": "go",
+      "directory": "user_service",
+      "dockerfile": "user_service/Dockerfile",
+      "image_name": "user-service",
+      "paths": [
+        "user_service/**"
+      ]
+    },
+    "product": {
+      "display_name": "Product Service",
+      "runtime": "go",
+      "directory": "product_service",
+      "dockerfile": "product_service/Dockerfile",
+      "image_name": "product-service",
+      "paths": [
+        "product_service/**"
+      ]
+    },
+    "order": {
+      "display_name": "Order Service",
+      "runtime": "go",
+      "directory": "order_service",
+      "dockerfile": "order_service/Dockerfile",
+      "image_name": "order-service",
+      "paths": [
+        "order_service/**"
+      ]
+    },
+    "notification": {
+      "display_name": "Notification Service",
+      "runtime": "python",
+      "directory": "notification_service",
+      "dockerfile": "notification_service/Dockerfile",
+      "image_name": "notification-service",
+      "paths": [
+        "notification_service/**"
+      ]
+    }
+  },
+  "contracts": [
+    {
+      "name": "product-order-grpc",
+      "description": "Shared Product gRPC contract consumed by Order. The repository currently keeps identical proto and generated stub files under both service trees.",
+      "paths": [
+        "product_service/proto/product/v1/**",
+        "order_service/proto/product/v1/**"
+      ],
+      "validation_services": [
+        "product",
+        "order"
+      ],
+      "image_services": [
+        "product",
+        "order"
+      ],
+      "integration_tests": [
+        "product-order-integration"
+      ]
+    },
+    {
+      "name": "order-notification-events",
+      "description": "Externally observable Order event envelope/payload schemas and RabbitMQ publisher contract (exchange, type, durability, AMQP properties). Requires contract and integration checks on both sides while rebuilding Order only.",
+      "paths": [
+        "order_service/internal/events/**",
+        "order_service/internal/messaging/rabbitmq/publisher.go"
+      ],
+      "validation_services": [
+        "order",
+        "notification"
+      ],
+      "image_services": [
+        "order"
+      ],
+      "integration_tests": [
+        "order-notification-integration"
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "name": "product-runtime-consumed-by-order",
+      "description": "Order calls Product over gRPC. Product implementation changes require Order validation/integration checks, while rebuilding Product only unless the proto contract changes.",
+      "paths": [
+        "product_service/**"
+      ],
+      "validation_services": [
+        "product",
+        "order"
+      ],
+      "integration_tests": [
+        "product-order-integration"
+      ],
+      "image_services": [
+        "product"
+      ]
+    },
+    {
+      "name": "order-messaging-runtime-consumed-by-notification",
+      "description": "Order RabbitMQ connection management and transactional outbox dispatcher changes require Order + Notification integration validation (not schema contract tests) and rebuild Order only.",
+      "paths": [
+        "order_service/internal/messaging/**"
+      ],
+      "validation_services": [
+        "order",
+        "notification"
+      ],
+      "integration_tests": [
+        "order-notification-integration"
+      ],
+      "image_services": [
+        "order"
+      ]
+    },
+    {
+      "name": "notification-consumes-order-events",
+      "description": "Changes to the Notification event consumer, event-processing service logic, or RabbitMQ topology settings require checking compatibility with the Order event producer.",
+      "paths": [
+        "notification_service/notifications/consumers/**",
+        "notification_service/notifications/services.py",
+        "notification_service/config/settings.py"
+      ],
+      "validation_services": [
+        "order",
+        "notification"
+      ],
+      "integration_tests": [
+        "order-notification-integration"
+      ],
+      "image_services": [
+        "notification"
+      ]
+    }
+  ],
+  "global_rules": [
+    {
+      "name": "ci-orchestrator-configuration",
+      "description": "Changes to GitHub Actions workflows, scripts, or dependency-graph rules require full validation of every service and check suite without forcing runtime image rebuilds.",
+      "paths": [
+        ".github/**"
+      ],
+      "validation_services": "all",
+      "image_services": []
+    },
+    {
+      "name": "shared-go-workspace",
+      "description": "A root Go workspace or root Go module affects all Go services (validation and images).",
+      "paths": [
+        "go.work",
+        "go.work.sum",
+        "go.mod",
+        "go.sum"
+      ],
+      "validation_services": [
+        "user",
+        "product",
+        "order"
+      ],
+      "image_services": [
+        "user",
+        "product",
+        "order"
+      ]
+    },
+    {
+      "name": "shared-python-tooling",
+      "description": "Root Python tooling configuration affects the Python Notification Service.",
+      "paths": [
+        "pyproject.toml",
+        "ruff.toml",
+        ".ruff.toml"
+      ],
+      "validation_services": [
+        "notification"
+      ],
+      "image_services": [
+        "notification"
+      ]
+    }
+  ],
+  "ignored_paths": [
+    "README.md",
+    "**/README.md",
+    "*.md",
+    "**/*.md",
+    "docs/**",
+    "**/docs/**",
+    "monorepo-orchestrator-starter/**",
+    "**/*.postman_collection.json",
+    "**/postman_environment.json"
+  ],
+  "fallback": {
+    "unknown_path": "all",
+    "diff_error": "all"
+  },
+  "pull_request_targets": {
+    "feature": [
+      "develop"
+    ],
+    "bugfix": [
+      "develop",
+      "release/*"
+    ],
+    "release": [
+      "main",
+      "develop"
+    ],
+    "hotfix": [
+      "main",
+      "develop",
+      "release/*"
+    ]
+  }
+}

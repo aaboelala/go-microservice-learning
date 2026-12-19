@@ -1,0 +1,381 @@
+name: Monorepo CI Orchestrator
+
+on:
+  pull_request:
+    branches:
+      - develop
+      - main
+      - 'release/**'
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+      - edited
+      - closed
+  push:
+    branches:
+      - 'feature/**'
+      - 'bugfix/**'
+      - 'hotfix/**'
+      - develop
+      - 'release/**'
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  merge_group:
+    types:
+      - checks_requested
+  workflow_dispatch:
+
+# Workflow-level permissions are strictly read-only.
+# Privileged publishing jobs declare job-level `packages: write` independently
+# and are guarded by trusted event/ref conditions + GitHub Environments.
+permissions:
+  contents: read
+  pull-requests: read
+
+# Never cancel protected-branch publish runs, tag promotions, or merged PR runs.
+# Merged PRs get a dedicated group so overlapping PR events cannot cancel
+# release digest promotion or hotfix publishing.
+concurrency:
+  group: >-
+    ${{
+      github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true
+      && format('orchestrator-merge-{0}', github.event.pull_request.number)
+      || format('orchestrator-{0}', github.event.pull_request.number || github.ref)
+    }}
+  cancel-in-progress: >-
+    ${{
+      (github.event_name == 'pull_request' && !(github.event.action == 'closed' && github.event.pull_request.merged == true))
+      || github.event_name == 'merge_group'
+    }}
+
+jobs:
+  plan:
+    name: Resolve Branch Policy and Dependency Impact
+    runs-on: ubuntu-latest
+    outputs:
+      policy: ${{ steps.resolve.outputs.policy }}
+      artifact_action: ${{ steps.resolve.outputs.artifact_action }}
+      source_branch: ${{ steps.resolve.outputs.source_branch }}
+      target_branch: ${{ steps.resolve.outputs.target_branch }}
+      release_version: ${{ steps.resolve.outputs.release_version }}
+      validation_services: ${{ steps.resolve.outputs.validation_services }}
+      go_validation_services: ${{ steps.resolve.outputs.go_validation_services }}
+      go_validation_targets: ${{ steps.resolve.outputs.go_validation_targets }}
+      python_validation_services: ${{ steps.resolve.outputs.python_validation_services }}
+      python_validation_targets: ${{ steps.resolve.outputs.python_validation_targets }}
+      contract_tests: ${{ steps.resolve.outputs.contract_tests }}
+      integration_tests: ${{ steps.resolve.outputs.integration_tests }}
+      image_services: ${{ steps.resolve.outputs.image_services }}
+      image_targets: ${{ steps.resolve.outputs.image_targets }}
+      unknown_paths: ${{ steps.resolve.outputs.unknown_paths }}
+      full_validation: ${{ steps.resolve.outputs.full_validation }}
+      branch_valid: ${{ steps.resolve.outputs.branch_valid }}
+      run_integration: ${{ steps.resolve.outputs.run_integration }}
+      run_pr_image_scan: ${{ steps.resolve.outputs.run_pr_image_scan }}
+      registry_write_allowed: ${{ steps.resolve.outputs.registry_write_allowed }}
+      ignored: ${{ steps.resolve.outputs.ignored }}
+      user_changed: ${{ steps.resolve.outputs.user_changed }}
+      product_changed: ${{ steps.resolve.outputs.product_changed }}
+      order_changed: ${{ steps.resolve.outputs.order_changed }}
+      notification_changed: ${{ steps.resolve.outputs.notification_changed }}
+      proto_changed: ${{ steps.resolve.outputs.proto_changed }}
+      events_changed: ${{ steps.resolve.outputs.events_changed }}
+      global_changed: ${{ steps.resolve.outputs.global_changed }}
+      changed_files_count: ${{ steps.resolve.outputs.changed_files_count }}
+      reason: ${{ steps.resolve.outputs.reason }}
+    steps:
+      - name: Checkout source and history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve orchestration plan
+        id: resolve
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_HEAD_REF: ${{ github.head_ref }}
+          GITHUB_BASE_REF: ${{ github.base_ref }}
+          IMPACT_CONFIG: .github/config/dependency-graph.json
+        run: python3 .github/scripts/resolve-impact.py
+
+  go-ci:
+    name: Go CI
+    needs: plan
+    if: >-
+      needs.plan.outputs.ignored != 'true'
+      && needs.plan.outputs.artifact_action != 'promote_release_digest'
+      && needs.plan.outputs.artifact_action != 'promote_version_tag'
+      && needs.plan.outputs.go_validation_targets != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.go_validation_targets) }}
+    uses: ./.github/workflows/go-service-ci.yml
+    permissions:
+      contents: read
+    with:
+      service: ${{ matrix.target.service }}
+      working-directory: ${{ matrix.target.directory }}
+      run-format-check: true
+      race-enabled: true
+      run-linter: ${{ vars.GO_LINTER_ENABLED == 'true' }}
+      sonar-enabled: ${{ vars.SONAR_ENABLED == 'true' }}
+      sonar-host-url: ${{ vars.SONAR_HOST_URL || 'https://sonarcloud.io' }}
+    secrets:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+  python-ci:
+    name: Python CI
+    needs: plan
+    if: >-
+      needs.plan.outputs.ignored != 'true'
+      && needs.plan.outputs.artifact_action != 'promote_release_digest'
+      && needs.plan.outputs.artifact_action != 'promote_version_tag'
+      && needs.plan.outputs.python_validation_targets != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.python_validation_targets) }}
+    uses: ./.github/workflows/python-service-ci.yml
+    permissions:
+      contents: read
+    with:
+      service: ${{ matrix.target.service }}
+      working-directory: ${{ matrix.target.directory }}
+      python-version: "3.11"
+      run-lint: ${{ vars.PYTHON_RUFF_ENABLED == 'true' }}
+      run-format-check: ${{ vars.PYTHON_RUFF_ENABLED == 'true' }}
+      sonar-enabled: ${{ vars.SONAR_ENABLED == 'true' }}
+      sonar-host-url: ${{ vars.SONAR_HOST_URL || 'https://sonarcloud.io' }}
+    secrets:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+  contract-tests:
+    name: Contract Tests
+    needs: plan
+    if: >-
+      needs.plan.outputs.ignored != 'true'
+      && needs.plan.outputs.artifact_action != 'promote_release_digest'
+      && needs.plan.outputs.artifact_action != 'promote_version_tag'
+      && needs.plan.outputs.contract_tests != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        contract: ${{ fromJSON(needs.plan.outputs.contract_tests) }}
+    uses: ./.github/workflows/contract-tests.yml
+    permissions:
+      contents: read
+    with:
+      contract: ${{ matrix.contract }}
+
+  integration-tests:
+    name: Integration Tests
+    needs: plan
+    if: >-
+      needs.plan.outputs.ignored != 'true'
+      && needs.plan.outputs.run_integration == 'true'
+      && needs.plan.outputs.integration_tests != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.plan.outputs.integration_tests) }}
+    uses: ./.github/workflows/integration-tests.yml
+    permissions:
+      contents: read
+    with:
+      suite: ${{ matrix.suite }}
+
+  pr-image-security:
+    name: PR Image Security Scan
+    needs: plan
+    if: >-
+      needs.plan.outputs.ignored != 'true'
+      && needs.plan.outputs.run_pr_image_scan == 'true'
+      && needs.plan.outputs.image_targets != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.image_targets) }}
+    uses: ./.github/workflows/pr-image-security.yml
+    permissions:
+      contents: read
+    with:
+      service: ${{ matrix.target.service }}
+      context: ${{ matrix.target.directory }}
+      dockerfile: ${{ matrix.target.dockerfile }}
+
+  # Stable Required Status Check configured on protected branches (`main`, `develop`, `release/*`).
+  # Always runs even if upstream jobs fail or are skipped, and verifies skipped jobs were
+  # explicitly marked unnecessary by the dependency graph.
+  required:
+    name: monorepo-ci / required
+    runs-on: ubuntu-latest
+    if: ${{ always() }}
+    needs:
+      - plan
+      - go-ci
+      - python-ci
+      - contract-tests
+      - integration-tests
+      - pr-image-security
+    permissions:
+      contents: read
+    steps:
+      - name: Evaluate required CI gate
+        shell: bash
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          BRANCH_VALID: ${{ needs.plan.outputs.branch_valid }}
+          IGNORED: ${{ needs.plan.outputs.ignored }}
+          ARTIFACT_ACTION: ${{ needs.plan.outputs.artifact_action }}
+          GO_TARGETS: ${{ needs.plan.outputs.go_validation_targets }}
+          GO_RESULT: ${{ needs.go-ci.result }}
+          PY_TARGETS: ${{ needs.plan.outputs.python_validation_targets }}
+          PY_RESULT: ${{ needs.python-ci.result }}
+          CONTRACT_TESTS: ${{ needs.plan.outputs.contract_tests }}
+          CONTRACT_RESULT: ${{ needs.contract-tests.result }}
+          RUN_INTEGRATION: ${{ needs.plan.outputs.run_integration }}
+          INTEGRATION_TESTS: ${{ needs.plan.outputs.integration_tests }}
+          INTEGRATION_RESULT: ${{ needs.integration-tests.result }}
+          RUN_PR_IMAGE_SCAN: ${{ needs.plan.outputs.run_pr_image_scan }}
+          IMAGE_TARGETS: ${{ needs.plan.outputs.image_targets }}
+          IMAGE_SCAN_RESULT: ${{ needs.pr-image-security.result }}
+        run: |
+          set -euo pipefail
+
+          fail=0
+          check_job() {
+            local label="$1"
+            local expected="$2"
+            local result="$3"
+            if [[ "$expected" == "true" ]]; then
+              if [[ "$result" != "success" ]]; then
+                echo "::error::Required check '${label}' did not succeed (result=${result})."
+                fail=1
+              else
+                echo "PASS: ${label} (result=${result})"
+              fi
+            else
+              echo "SKIP (unaffected or not required by policy): ${label} (result=${result})"
+            fi
+          }
+
+          if [[ "$PLAN_RESULT" != "success" || "$BRANCH_VALID" != "true" ]]; then
+            echo "::error::Orchestrator plan failed or branch policy rejected (plan=${PLAN_RESULT}, branch_valid=${BRANCH_VALID})."
+            exit 1
+          fi
+
+          if [[ "$IGNORED" == "true" ]]; then
+            echo "PASS: Event explicitly ignored by policy (no validation required)."
+            exit 0
+          fi
+
+          is_promote="false"
+          if [[ "$ARTIFACT_ACTION" == "promote_release_digest" || "$ARTIFACT_ACTION" == "promote_version_tag" ]]; then
+            is_promote="true"
+          fi
+
+          go_expected="false"
+          [[ "$is_promote" == "false" && "$GO_TARGETS" != "[]" && -n "$GO_TARGETS" ]] && go_expected="true"
+
+          py_expected="false"
+          [[ "$is_promote" == "false" && "$PY_TARGETS" != "[]" && -n "$PY_TARGETS" ]] && py_expected="true"
+
+          contract_expected="false"
+          [[ "$is_promote" == "false" && "$CONTRACT_TESTS" != "[]" && -n "$CONTRACT_TESTS" ]] && contract_expected="true"
+
+          integration_expected="false"
+          [[ "$RUN_INTEGRATION" == "true" && "$INTEGRATION_TESTS" != "[]" && -n "$INTEGRATION_TESTS" ]] && integration_expected="true"
+
+          image_scan_expected="false"
+          [[ "$RUN_PR_IMAGE_SCAN" == "true" && "$IMAGE_TARGETS" != "[]" && -n "$IMAGE_TARGETS" ]] && image_scan_expected="true"
+
+          check_job "go-ci" "$go_expected" "$GO_RESULT"
+          check_job "python-ci" "$py_expected" "$PY_RESULT"
+          check_job "contract-tests" "$contract_expected" "$CONTRACT_RESULT"
+          check_job "integration-tests" "$integration_expected" "$INTEGRATION_RESULT"
+          check_job "pr-image-security" "$image_scan_expected" "$IMAGE_SCAN_RESULT"
+
+          if [[ "$fail" -ne 0 ]]; then
+            exit 1
+          fi
+          echo "PASS: All required checks succeeded."
+
+  # Trusted artifact publishing (ONLY develop push, release/* push, or merged hotfix/* -> main PR).
+  # Never runs on PR validation or short-lived branch pushes.
+  build-publish:
+    name: Build, Scan & Publish
+    needs: [plan, required]
+    if: >-
+      needs.required.result == 'success'
+      && needs.plan.outputs.ignored != 'true'
+      && needs.plan.outputs.image_targets != '[]'
+      && (
+        (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/release/')))
+        || (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' && startsWith(github.event.pull_request.head.ref, 'hotfix/'))
+      )
+      && (
+        needs.plan.outputs.artifact_action == 'publish_dev_images'
+        || needs.plan.outputs.artifact_action == 'publish_rc_images'
+        || needs.plan.outputs.artifact_action == 'build_and_publish_hotfix'
+      )
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.image_targets) }}
+    uses: ./.github/workflows/build-publish.yml
+    with:
+      service: ${{ matrix.target.service }}
+      context: ${{ matrix.target.directory }}
+      dockerfile: ${{ matrix.target.dockerfile }}
+      image-basename: ${{ matrix.target.image_name }}
+      artifact-action: ${{ needs.plan.outputs.artifact_action }}
+      release-version: ${{ needs.plan.outputs.release_version }}
+      environment-name: >-
+        ${{
+          needs.plan.outputs.artifact_action == 'publish_dev_images' && 'development'
+          || needs.plan.outputs.artifact_action == 'publish_rc_images' && 'release-candidate'
+          || 'production'
+        }}
+      buildkit-cache-enabled: ${{ vars.BUILDKIT_CACHE_ENABLED == 'true' && 'true' || 'false' }}
+
+  # Release digest promotion (NO REBUILD).
+  # Only runs on merged release/* -> main PRs or strict vMAJOR.MINOR.PATCH tag pushes.
+  promote-release:
+    name: Promote Approved Release Digest
+    needs: [plan, required]
+    if: >-
+      needs.required.result == 'success'
+      && needs.plan.outputs.ignored != 'true'
+      && (
+        (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' && startsWith(github.event.pull_request.head.ref, 'release/'))
+        || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))
+      )
+      && (
+        needs.plan.outputs.artifact_action == 'promote_release_digest'
+        || needs.plan.outputs.artifact_action == 'promote_version_tag'
+      )
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    uses: ./.github/workflows/promote-release.yml
+    with:
+      artifact-action: ${{ needs.plan.outputs.artifact_action }}
+      release-version: ${{ needs.plan.outputs.release_version }}
+      required-services-json: ${{ needs.plan.outputs.image_services }}
+      source-commit-sha: >-
+        ${{
+          github.event_name == 'pull_request' && github.event.pull_request.head.sha
+          || github.sha
+        }}
