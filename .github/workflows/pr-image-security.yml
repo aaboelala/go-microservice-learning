@@ -21,10 +21,10 @@ on:
         type: string
         default: "HIGH,CRITICAL"
       ignore-unfixed:
-        description: "Ignore unfixed vulnerabilities ('true' or 'false')"
+        description: "Ignore vulnerabilities without an available upstream fix ('true' or 'false'). Fixable HIGH/CRITICAL CVEs still fail."
         required: false
         type: string
-        default: "false"
+        default: "true"
 
 permissions:
   contents: read

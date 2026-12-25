@@ -15,9 +15,10 @@ ENV PATH="/opt/venv/bin:$PATH"
 
 COPY requirements.txt ./
 # psycopg2-binary ships prebuilt wheels with libpq bundled (no compiler needed).
-# Gunicorn serves WSGI in production; add it to requirements.txt if you want
-# local/dev parity as well.
-RUN pip install --no-cache-dir -r requirements.txt gunicorn==27.0.1
+# Gunicorn serves WSGI in production; remove build-only tooling from the runtime venv
+# to shrink attack surface and eliminate vendored setuptools CVEs (jaraco.context, wheel).
+RUN pip install --no-cache-dir -r requirements.txt gunicorn==27.0.1 \
+    && python -m pip uninstall -y setuptools wheel pip
 
 # --- Stage 2: Slim non-root runtime ---
 FROM python:3.11-slim AS runtime
@@ -26,6 +27,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DJANGO_SETTINGS_MODULE=config.settings \
     PATH="/opt/venv/bin:$PATH"
+
+# Remove unused build-time setuptools/wheel vendored packages from base image.
+RUN rm -rf /usr/local/lib/python3.11/site-packages/setuptools* /usr/local/lib/python3.11/site-packages/wheel*
 
 # Explicit non-root UID/GID with no home directory or login shell.
 RUN groupadd --gid 10001 appgroup \
