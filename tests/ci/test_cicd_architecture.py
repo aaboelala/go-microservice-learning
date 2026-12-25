@@ -29,6 +29,7 @@ resolver = load_module("resolve_impact_root", SCRIPTS_DIR / "resolve-impact.py")
 proto_sync = load_module("check_proto_sync_root", SCRIPTS_DIR / "check-proto-sync.py")
 event_contract = load_module("check_event_contract_root", SCRIPTS_DIR / "check-event-contract.py")
 manifest_mod = load_module("resolve_release_manifest", SCRIPTS_DIR / "resolve-release-manifest.py")
+sarif_summary = load_module("print_sarif_summary", SCRIPTS_DIR / "print-sarif-summary.py")
 
 CONFIG = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 ZERO_SHA = "0" * 40
@@ -44,6 +45,37 @@ class DependencyGraphTests(unittest.TestCase):
         for svc_id, meta in CONFIG["services"].items():
             self.assertTrue((REPO_ROOT / meta["directory"]).is_dir(), svc_id)
             self.assertTrue((REPO_ROOT / meta["dockerfile"]).is_file(), svc_id)
+
+    def test_config_globs_match_real_files_and_rule_names_are_unique(self):
+        repo_files = [
+            str(p.relative_to(REPO_ROOT).as_posix())
+            for p in REPO_ROOT.rglob("*")
+            if p.is_file() and ".git" not in p.parts
+        ]
+        seen_names: set[str] = set()
+        for section in ("contracts", "dependencies", "global_rules"):
+            for rule in CONFIG.get(section, []):
+                name = rule["name"]
+                self.assertNotIn(name, seen_names, f"Duplicate rule name: {name}")
+                seen_names.add(name)
+                if section in ("contracts", "dependencies"):
+                    for pattern in rule["paths"]:
+                        matched = [f for f in repo_files if resolver.matches(f, pattern)]
+                        self.assertTrue(
+                            matched,
+                            f"{section}[{name}] pattern '{pattern}' matched no real repository files",
+                        )
+        for svc_id, meta in CONFIG["services"].items():
+            for pattern in meta["paths"]:
+                matched = [f for f in repo_files if resolver.matches(f, pattern)]
+                self.assertTrue(matched, f"services[{svc_id}] pattern '{pattern}' matched no files")
+
+    def test_ci_self_test_path_does_not_trigger_unknown_or_image_builds(self):
+        r = resolver.resolve_paths(["tests/ci/test_cicd_architecture.py"], CONFIG)
+        self.assertEqual(r["unknown_paths"], [])
+        self.assertEqual(r["image_services"], [])
+        self.assertEqual(r["validation_services"], [])
+        self.assertFalse(r["full_validation"])
 
     def test_only_user_changed(self):
         r = resolver.resolve_paths(["user_service/main.go"], CONFIG)
@@ -148,8 +180,8 @@ class DependencyGraphTests(unittest.TestCase):
         self.assertEqual(mixed["image_services"], ["user"])
         self.assertNotIn("without rebuilding runtime images", mixed["reason"])
 
-    def test_docs_and_starter_ignored_and_unknown_falls_back(self):
-        for p in ("README.md", "docs/cicd-architecture.md", "monorepo-orchestrator-starter/README.md"):
+    def test_docs_ignored_and_unknown_falls_back(self):
+        for p in ("README.md", "docs/cicd-architecture.md", "order_service/docs/order_service.md"):
             r = resolver.resolve_paths([p], CONFIG)
             self.assertEqual(r["validation_services"], [], p)
             self.assertEqual(r["image_services"], [], p)
@@ -207,6 +239,21 @@ class DependencyGraphTests(unittest.TestCase):
         del bad["services"]["user"]["image_name"]
         with self.assertRaises(resolver.PlanningError):
             resolver.validate_config(bad)
+
+        bad_svc_ref = copy.deepcopy(CONFIG)
+        bad_svc_ref["contracts"][0]["validation_services"].append("nonexistent")
+        with self.assertRaises(resolver.PlanningError):
+            resolver.validate_config(bad_svc_ref)
+
+        bad_runtime = copy.deepcopy(CONFIG)
+        bad_runtime["services"]["user"]["runtime"] = "rust"
+        with self.assertRaises(resolver.PlanningError):
+            resolver.validate_config(bad_runtime)
+
+        bad_order = copy.deepcopy(CONFIG)
+        bad_order["service_order"].append("ghost")
+        with self.assertRaises(resolver.PlanningError):
+            resolver.validate_config(bad_order)
 
 
 class GitFlowPolicyTests(unittest.TestCase):
@@ -298,6 +345,70 @@ class GitFlowPolicyTests(unittest.TestCase):
                     CONFIG,
                 )
 
+    def test_pr_edited_closed_unmerged_and_merged_backflow(self):
+        with self.assertRaises(resolver.PlanningError):
+            self.pr("feature/x", "main", action="edited")
+        self.assertEqual(self.pr("bugfix/x", "release/1.2.0", action="edited")["policy"], "pull_request_validation")
+
+        closed = self.pr("feature/x", "main", action="closed", merged=False)
+        self.assertEqual(closed["policy"], "closed_without_merge")
+        self.assertTrue(closed["ignored"])
+
+        for head, base in (
+            ("feature/x", "develop"),
+            ("bugfix/x", "develop"),
+            ("bugfix/x", "release/1.2.0"),
+            ("release/1.2.0", "develop"),
+            ("hotfix/x", "develop"),
+            ("hotfix/x", "release/1.2.0"),
+        ):
+            res = self.pr(head, base, action="closed", merged=True)
+            self.assertEqual(res["policy"], "merged_backflow_pr", f"{head} -> {base}")
+            self.assertTrue(res["ignored"])
+            self.assertEqual(res["artifact_action"], "none")
+
+    def test_branch_and_tag_deletions_merge_group_and_dispatch(self):
+        for branch in ("feature/a", "bugfix/b", "hotfix/c", "release/1.0.0", "develop"):
+            res = resolver.classify_event(
+                "push",
+                {"ref": f"refs/heads/{branch}", "deleted": True, "before": SHA_A, "after": ZERO_SHA},
+                {"GITHUB_REF_NAME": branch},
+                CONFIG,
+            )
+            self.assertEqual(res["policy"], "branch_deleted", branch)
+            self.assertTrue(res["ignored"])
+
+        tag_del = resolver.classify_event(
+            "push",
+            {"ref": "refs/tags/v1.2.0", "deleted": True, "before": SHA_A, "after": ZERO_SHA},
+            {"GITHUB_REF_TYPE": "tag", "GITHUB_REF_NAME": "v1.2.0"},
+            CONFIG,
+        )
+        self.assertEqual(tag_del["policy"], "tag_deleted")
+        self.assertTrue(tag_del["ignored"])
+
+        for base in ("main", "develop", "release/1.0.0"):
+            mq = resolver.classify_event(
+                "merge_group",
+                {"merge_group": {"base_ref": f"refs/heads/{base}", "head_ref": "queue"}},
+                {},
+                CONFIG,
+            )
+            self.assertEqual(mq["policy"], "merge_queue_validation")
+            self.assertEqual(mq["artifact_action"], "none")
+
+        with self.assertRaises(resolver.PlanningError):
+            resolver.classify_event(
+                "merge_group",
+                {"merge_group": {"base_ref": "refs/heads/feature/x", "head_ref": "queue"}},
+                {},
+                CONFIG,
+            )
+
+        wd = resolver.classify_event("workflow_dispatch", {}, {"GITHUB_REF_NAME": "develop"}, CONFIG)
+        self.assertEqual(wd["policy"], "manual_full_validation")
+        self.assertEqual(wd["artifact_action"], "none")
+
     def test_detector_failure_triggers_full_validation_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -340,6 +451,81 @@ class ContractAndManifestTests(unittest.TestCase):
     def test_repo_proto_and_event_contracts_pass(self):
         self.assertEqual(proto_sync.check_proto_sync(REPO_ROOT), [])
         self.assertEqual(event_contract.check_event_contract(REPO_ROOT), [])
+
+    def test_proto_sync_detects_drift_and_missing_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            left = root / "product_service/proto/product/v1/product.proto"
+            right = root / "order_service/proto/product/v1/product.proto"
+            left.parent.mkdir(parents=True)
+            right.parent.mkdir(parents=True)
+            left.write_text("message A { uint64 id = 1; }\n", encoding="utf-8")
+            right.write_text("message A { string id = 1; }\n", encoding="utf-8")
+            errs = proto_sync.check_proto_sync(root)
+            self.assertEqual(len(errs), 3)
+            self.assertTrue(errs[0].startswith("DRIFT:"))
+            self.assertTrue(errs[1].startswith("MISSING:"))
+            self.assertTrue(errs[2].startswith("MISSING:"))
+
+    def test_event_contract_detects_exchange_routing_and_version_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {
+                "order_service/internal/events/order_created.go": 'EventType: "order.created"\nSchemaVersion: 2\n',
+                "order_service/internal/messaging/rabbitmq/publisher.go": 'DefaultExchange = "wrong.events"\nExchangeType = "direct"\n',
+                "notification_service/config/settings.py": "'EXCHANGE_NAME': 'order.events'\n'EXCHANGE_TYPE': 'topic'\n'ROUTING_KEYS': ['order.created', 'order.cancelled']\n",
+                "notification_service/notifications/consumers/order_consumer.py": "if event_type == 'order.other':\nif schema_version != 1:\n",
+            }
+            for rel, content in files.items():
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+            errs = event_contract.check_event_contract(root)
+            self.assertTrue(any("EXCHANGE MISMATCH" in e for e in errs))
+            self.assertTrue(any("EXCHANGE TYPE MISMATCH" in e for e in errs))
+            self.assertTrue(any("ROUTING KEY MISMATCH" in e for e in errs))
+            self.assertTrue(any("CONSUMER HANDLER MISMATCH" in e for e in errs))
+            self.assertTrue(any("SCHEMA VERSION MISMATCH" in e for e in errs))
+
+    def test_sarif_summary_formats_findings_and_empty_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "test.sarif"
+            p.write_text(
+                json.dumps(
+                    {
+                        "runs": [
+                            {
+                                "tool": {
+                                    "driver": {
+                                        "rules": [
+                                            {
+                                                "id": "CVE-2026-0001",
+                                                "help": {
+                                                    "text": "Severity: HIGH\nPackage: stdlib\nFixed Version: 1.26.12\n"
+                                                },
+                                            }
+                                        ]
+                                    }
+                                },
+                                "results": [
+                                    {
+                                        "ruleId": "CVE-2026-0001",
+                                        "level": "error",
+                                        "locations": [
+                                            {"physicalLocation": {"artifactLocation": {"uri": "server"}}}
+                                        ],
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            count, md = sarif_summary.summarize_sarif(p, "Test Scan")
+            self.assertEqual(count, 1)
+            self.assertIn("CVE-2026-0001", md)
+            self.assertIn("1.26.12", md)
 
     def test_release_manifest_promotion_preserves_exact_digest(self):
         manifest = {
@@ -470,12 +656,28 @@ class WorkflowSecurityAndContractTests(unittest.TestCase):
         self.assertEqual(orch["permissions"], {"contents": "read", "pull-requests": "read"})
         self.assertNotIn("main", on_block["push"]["branches"])
         self.assertIn("edited", on_block["pull_request"]["types"])
-        self.assertIn("v[0-9]+.[0-9]+.[0-9]+", on_block["push"]["tags"])
+        self.assertIn("v[0-9]*.[0-9]*.[0-9]*", on_block["push"]["tags"])
+        self.assertNotIn("v[0-9]+.[0-9]+.[0-9]+", on_block["push"]["tags"])
         self.assertNotIn("paths", on_block["pull_request"])
+
+        # Independent self-test job must NOT depend on `plan` and MUST gate `required`
+        self_test = orch["jobs"]["orchestrator-self-test"]
+        self.assertNotIn("needs", self_test)
+        self.assertEqual(self_test["permissions"], {"contents": "read"})
+        self.assertIn("unittest discover -s tests/ci", str(self_test["steps"]))
+        self.assertIn("orchestrator-self-test", orch["jobs"]["required"]["needs"])
+        self.assertIn("SELF_TEST_RESULT", str(orch["jobs"]["required"]["steps"]))
+
         self.assertEqual(orch["jobs"]["required"]["name"], "monorepo-ci / required")
         self.assertIn("always()", orch["jobs"]["required"]["if"])
         for readonly_job in ("go-ci", "python-ci", "contract-tests", "integration-tests", "pr-image-security"):
             self.assertEqual(orch["jobs"][readonly_job]["permissions"], {"contents": "read"}, readonly_job)
+
+        # Verify Python unit test workflow supplies non-empty dummy JWT env
+        py_wf = yaml.safe_load((WORKFLOWS_DIR / "python-service-ci.yml").read_text(encoding="utf-8"))
+        py_verify_step = next(s for s in py_wf["jobs"]["verify"]["steps"] if s.get("id") == "py_verify")
+        self.assertTrue(py_verify_step.get("env", {}).get("JWT_SECRET_KEY"))
+        self.assertEqual(py_verify_step.get("env", {}).get("JWT_ALGORITHM"), "HS256")
 
         # Verify publish and promote jobs have independent trusted event guards
         pub_if = orch["jobs"]["build-publish"]["if"]
@@ -488,6 +690,39 @@ class WorkflowSecurityAndContractTests(unittest.TestCase):
         self.assertIn("merged == true", promo_if)
         self.assertIn("release/", promo_if)
         self.assertIn("ref_type == 'tag'", promo_if)
+
+    def test_reusable_workflow_callers_and_outputs_stay_in_sync(self):
+        orch = yaml.safe_load((WORKFLOWS_DIR / "orchestrator.yml").read_text(encoding="utf-8"))
+        for job_id, job in orch["jobs"].items():
+            uses = str(job.get("uses", ""))
+            if not uses.startswith("./"):
+                continue
+            target_path = REPO_ROOT / uses.removeprefix("./")
+            self.assertTrue(target_path.is_file(), f"Missing reusable workflow: {target_path}")
+            target = yaml.safe_load(target_path.read_text(encoding="utf-8"))
+            wc = target.get("on", target.get(True))["workflow_call"]
+            declared_inputs = wc.get("inputs") or {}
+            passed_inputs = job.get("with") or {}
+            self.assertEqual(set(passed_inputs) - set(declared_inputs), set(), f"{job_id} unknown inputs")
+            missing_req = {k for k, v in declared_inputs.items() if v.get("required") and k not in passed_inputs}
+            self.assertEqual(missing_req, set(), f"{job_id} missing required inputs")
+
+        orch_outputs = set(orch["jobs"]["plan"]["outputs"].keys())
+        plan = {
+            **resolver.classify_event("workflow_dispatch", {}, {}, CONFIG),
+            **resolver.resolve_paths([], CONFIG),
+            "branch_valid": True,
+            "registry_write_allowed": False,
+            "changed_files_count": 0,
+        }
+        with tempfile.NamedTemporaryFile(mode="r+", delete=False) as tf:
+            out_path = tf.name
+        try:
+            resolver.write_outputs(plan, out_path)
+            script_outputs = {line.split("=", 1)[0] for line in Path(out_path).read_text().splitlines()}
+        finally:
+            os.unlink(out_path)
+        self.assertEqual(orch_outputs - script_outputs, set())
 
 
 if __name__ == "__main__":

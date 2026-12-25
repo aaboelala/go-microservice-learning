@@ -94,6 +94,15 @@ jobs:
             -Dsonar.go.coverage.reportPaths=coverage.out
           quality-gate-wait: "true"
 
+      - name: Print Trivy dependency scan summary
+        if: ${{ always() && steps.trivy_deps.outputs.report-path != '' }}
+        shell: bash
+        env:
+          REPORT_PATH: ${{ steps.trivy_deps.outputs.report-path }}
+          SERVICE: ${{ inputs.service }}
+        run: |
+          python3 .github/scripts/print-sarif-summary.py "$REPORT_PATH" --title "Trivy Dependency Scan (${SERVICE})"
+
       - name: Upload dependency scan report
         if: ${{ always() && steps.trivy_deps.outputs.report-path != '' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

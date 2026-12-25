@@ -63,6 +63,10 @@ jobs:
       - name: Python verify (install, tests, coverage)
         id: py_verify
         uses: aaboelala/ci-cd-component/.github/actions/python-verify@01380bf15cc77c486d67c4386e522d80e4995e1e # main
+        env:
+          # Ephemeral dummy values for isolated unit tests (never use real prod secrets in CI unit tests).
+          JWT_SECRET_KEY: ci-test-secret-key-at-least-32-bytes-long
+          JWT_ALGORITHM: HS256
         with:
           python-version: ${{ inputs.python-version }}
           working-directory: ${{ inputs.working-directory }}
@@ -95,6 +99,15 @@ jobs:
           sonar-args: >-
             -Dsonar.python.coverage.reportPaths=coverage.xml
           quality-gate-wait: "true"
+
+      - name: Print Trivy dependency scan summary
+        if: ${{ always() && steps.trivy_deps.outputs.report-path != '' }}
+        shell: bash
+        env:
+          REPORT_PATH: ${{ steps.trivy_deps.outputs.report-path }}
+          SERVICE: ${{ inputs.service }}
+        run: |
+          python3 .github/scripts/print-sarif-summary.py "$REPORT_PATH" --title "Trivy Dependency Scan (${SERVICE})"
 
       - name: Upload dependency scan report
         if: ${{ always() && steps.trivy_deps.outputs.report-path != '' }}

@@ -43,4 +43,3 @@ func main() {
 	prettyJSON, _ := json.MarshalIndent(resp, "", "  ")
 	fmt.Printf("Success! Received Product:\n%s\n", string(prettyJSON))
 }
-

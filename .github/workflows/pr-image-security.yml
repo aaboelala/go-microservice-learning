@@ -57,6 +57,15 @@ jobs:
           report-format: sarif
           report-path: reports/trivy-image-${{ inputs.service }}.sarif
 
+      - name: Print Trivy image scan summary
+        if: ${{ always() && steps.scan.outputs.report-path != '' }}
+        shell: bash
+        env:
+          REPORT_PATH: ${{ steps.scan.outputs.report-path }}
+          SERVICE: ${{ inputs.service }}
+        run: |
+          python3 .github/scripts/print-sarif-summary.py "$REPORT_PATH" --title "Trivy Image Scan (${SERVICE})"
+
       - name: Upload image scan report
         if: ${{ always() && steps.scan.outputs.report-path != '' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

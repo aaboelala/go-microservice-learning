@@ -154,6 +154,15 @@
       "image_services": []
     },
     {
+      "name": "ci-self-tests",
+      "description": "Changes solely to CI self-tests are validated by the independent orchestrator-self-test job without rebuilding runtime service images.",
+      "paths": [
+        "tests/ci/**"
+      ],
+      "validation_services": [],
+      "image_services": []
+    },
+    {
       "name": "shared-go-workspace",
       "description": "A root Go workspace or root Go module affects all Go services (validation and images).",
       "paths": [
@@ -196,7 +205,6 @@
     "**/*.md",
     "docs/**",
     "**/docs/**",
-    "monorepo-orchestrator-starter/**",
     "**/*.postman_collection.json",
     "**/postman_environment.json"
   ],

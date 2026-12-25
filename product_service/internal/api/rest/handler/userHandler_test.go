@@ -135,4 +135,3 @@ func TestREST_GetProduct_InternalError(t *testing.T) {
 		t.Errorf("expected 500 Internal Server Error, got %d", resp.StatusCode)
 	}
 }
-

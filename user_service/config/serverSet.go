@@ -28,17 +28,17 @@ func LoadConfig() *Config {
 			log.Println("error loading .env file:", err)
 		}
 	}
-		return &Config{
-			ServerPort:    getEnv("SERVER_PORT", "8080"),
-			DBHost:        getEnv("DB_HOST", "localhost"),
-			DBPort:        getEnv("DB_PORT", "5432"),
-			DBUser:        getEnv("DB_USER", "postgres"),
-			DBPassword:    getEnv("DB_PASSWORD", "postgres"),
-			DBName:        getEnv("DB_NAME", "user_service"),
-			DBSSLMode:     getEnv("DB_SSLMODE", "disable"),
-			JWTSecret:     getEnv("JWT_SECRET", "super-secret-jwt-key"),
-			JWTExpiration: parseDuration(getEnv("JWT_EXPIRATION", "24h")),
-		}
+	return &Config{
+		ServerPort:    getEnv("SERVER_PORT", "8080"),
+		DBHost:        getEnv("DB_HOST", "localhost"),
+		DBPort:        getEnv("DB_PORT", "5432"),
+		DBUser:        getEnv("DB_USER", "postgres"),
+		DBPassword:    getEnv("DB_PASSWORD", "postgres"),
+		DBName:        getEnv("DB_NAME", "user_service"),
+		DBSSLMode:     getEnv("DB_SSLMODE", "disable"),
+		JWTSecret:     getEnv("JWT_SECRET", "super-secret-jwt-key"),
+		JWTExpiration: parseDuration(getEnv("JWT_EXPIRATION", "24h")),
+	}
 }
 
 // DSN generates PostgreSQL connection string for GORM.

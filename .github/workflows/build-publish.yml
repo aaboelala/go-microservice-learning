@@ -139,6 +139,15 @@ jobs:
           report-format: sarif
           report-path: reports/trivy-image-${{ inputs.service }}.sarif
 
+      - name: Print Trivy image scan summary
+        if: ${{ always() && steps.scan.outputs.report-path != '' }}
+        shell: bash
+        env:
+          REPORT_PATH: ${{ steps.scan.outputs.report-path }}
+          SERVICE: ${{ inputs.service }}
+        run: |
+          python3 .github/scripts/print-sarif-summary.py "$REPORT_PATH" --title "Pre-Publish Trivy Image Scan (${SERVICE})"
+
       - name: Build and push immutable image to GHCR (with SBOM and provenance)
         id: publish
         uses: aaboelala/ci-cd-component/.github/actions/docker-buildx-push@01380bf15cc77c486d67c4386e522d80e4995e1e # main

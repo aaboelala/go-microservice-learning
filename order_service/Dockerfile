@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # --- Stage 1: Build static Go binary ---
-FROM golang:1.26.3-alpine AS builder
+FROM golang:1.26.12-alpine AS builder
 
 WORKDIR /src
 
