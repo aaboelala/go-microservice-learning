@@ -76,7 +76,10 @@ jobs:
           run-format-check: ${{ inputs.run-format-check }}
           run-tests: "true"
           test-command: pytest
-          coverage-enabled: "true"
+          # Workaround for ci-cd-component python-verify@01380bf setting env `COVERAGE_FILE`,
+          # which collides with coverage.py's reserved SQLite data-file env var.
+          # Re-enable after renaming `COVERAGE_FILE` -> `COVERAGE_OUTPUT_FILE` in ci-cd-component and bumping SHA.
+          coverage-enabled: "false"
           coverage-file: coverage.xml
 
       - name: Trivy dependency scan (SCA)
