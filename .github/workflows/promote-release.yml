@@ -1,4 +1,4 @@
-name: Reusable - Promote Approved Image Digest (No Rebuild)
+name: Reusable - Promote Approved Release Snapshot (No Rebuild)
 
 on:
   workflow_call:
@@ -8,64 +8,133 @@ on:
         required: true
         type: string
       release-version:
-        description: "SemVer version without 'v' prefix (e.g., 1.2.0)"
-        required: true
-        type: string
-      required-services-json:
-        description: "JSON array of service IDs to promote"
+        description: "Strict SemVer version without 'v' prefix (e.g., 1.2.0)"
         required: true
         type: string
       source-commit-sha:
-        description: "Exact commit SHA whose tested manifest digests must be promoted"
+        description: "Exact release commit SHA (for release/* -> main PR) or tagged commit SHA (for vX.Y.Z tag)"
         required: true
         type: string
+      merge-commit-sha:
+        description: "Resulting merge commit SHA on main (binds prod-<merge_sha12> to the promoted snapshot)"
+        required: false
+        type: string
+        default: ""
+      approved-snapshot-digest:
+        description: "Optional immutable sha256 digest approved by QA (if set, promotion fails if mismatched)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
-  packages: write
-  actions: read
 
 jobs:
   resolve:
-    name: Resolve Verified Immutable Digests
+    name: Resolve & Verify Immutable Release Snapshot
     if: >-
       (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' && startsWith(github.event.pull_request.head.ref, 'release/'))
       || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))
     runs-on: ubuntu-latest
     environment: production
+    permissions:
+      contents: read
+      packages: read
     outputs:
-      promotions: ${{ steps.resolve.outputs.promotions }}
+      promotions: ${{ steps.validate.outputs.promotions }}
+      snapshot_repo: ${{ steps.pull.outputs.snapshot_repo }}
+      snapshot_digest: ${{ steps.pull.outputs.snapshot_digest }}
+      release_commit: ${{ steps.validate.outputs.release_commit }}
+      target_snapshot_tags: ${{ steps.pull.outputs.target_snapshot_tags }}
     steps:
-      - name: Checkout scripts
+      - name: Checkout verification scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Resolve immutable digests from successful build manifests (fail closed)
-        id: resolve
+      - name: Install oras CLI (checksum-verified)
+        run: bash .github/scripts/install-oras.sh
+
+      - name: Pull immutable Release Snapshot from GHCR (fail closed)
+        id: pull
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          SOURCE_COMMIT_SHA: ${{ inputs.source-commit-sha }}
-          REQUIRED_SERVICES_JSON: ${{ inputs.required-services-json }}
-          RELEASE_VERSION: ${{ inputs.release-version }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          REPO_OWNER: ${{ github.repository_owner }}
           ARTIFACT_ACTION: ${{ inputs.artifact-action }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
+          SOURCE_COMMIT_SHA: ${{ inputs.source-commit-sha }}
+          MERGE_COMMIT_SHA: ${{ inputs.merge-commit-sha || inputs.source-commit-sha }}
+          APPROVED_SNAPSHOT_DIGEST: ${{ inputs.approved-snapshot-digest }}
         run: |
           set -euo pipefail
+          owner_lc="${REPO_OWNER,,}"
+          snapshot_repo="ghcr.io/${owner_lc}/release-manifests"
+          src_short="${SOURCE_COMMIT_SHA:0:12}"
+          merge_short="${MERGE_COMMIT_SHA:0:12}"
+
+          # Never resolve by version alone or mutable `rc-*-latest` pointers.
           if [[ "$ARTIFACT_ACTION" == "promote_release_digest" ]]; then
-            allowed="publish_rc_images"
+            source_ref="${snapshot_repo}:rc-${RELEASE_VERSION}-${src_short}"
+            target_tags="$(printf 'prod-%s\nv%s' "$merge_short" "$RELEASE_VERSION")"
           elif [[ "$ARTIFACT_ACTION" == "promote_version_tag" ]]; then
-            allowed="publish_rc_images,build_and_publish_hotfix"
+            source_ref="${snapshot_repo}:prod-${src_short}"
+            target_tags="v${RELEASE_VERSION}"
           else
-            echo "::error::Unsupported artifact-action '$ARTIFACT_ACTION' for promote-release."
+            echo "::error::Unsupported artifact-action '${ARTIFACT_ACTION}' for promote-release."
             exit 1
           fi
-          python3 .github/scripts/resolve-release-manifest.py \
-            --repo "$GITHUB_REPOSITORY" \
-            --head-sha "$SOURCE_COMMIT_SHA" \
-            --required-services-json "$REQUIRED_SERVICES_JSON" \
-            --allowed-actions "$allowed" \
-            --release-version "$RELEASE_VERSION"
+
+          echo "$GITHUB_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null
+
+          # Resolve immutable digest before pulling so QA digest pinning & immutability are enforced.
+          snapshot_digest="$(oras resolve "$source_ref")"
+          if [[ ! "$snapshot_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Failed to resolve valid sha256 digest for '${source_ref}', got '${snapshot_digest}'."
+            exit 1
+          fi
+
+          if [[ -n "$APPROVED_SNAPSHOT_DIGEST" && "$snapshot_digest" != "$APPROVED_SNAPSHOT_DIGEST" ]]; then
+            echo "::error::Snapshot digest mismatch: approved '${APPROVED_SNAPSHOT_DIGEST}', resolved '${snapshot_digest}'."
+            exit 1
+          fi
+
+          mkdir -p snapshot
+          oras pull -o snapshot "${snapshot_repo}@${snapshot_digest}"
+
+          if [[ ! -f snapshot/release-snapshot.json ]]; then
+            echo "::error::Pulled snapshot '${snapshot_repo}@${snapshot_digest}' is missing release-snapshot.json."
+            exit 1
+          fi
+
+          echo "snapshot_repo=${snapshot_repo}" >> "$GITHUB_OUTPUT"
+          echo "snapshot_digest=${snapshot_digest}" >> "$GITHUB_OUTPUT"
+          echo "source_ref=${source_ref}" >> "$GITHUB_OUTPUT"
+          {
+            echo "target_snapshot_tags<<EOF"
+            printf '%s\n' "$target_tags"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate snapshot completeness and provenance
+        id: validate
+        env:
+          ARTIFACT_ACTION: ${{ inputs.artifact-action }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
+          SOURCE_COMMIT_SHA: ${{ inputs.source-commit-sha }}
+          MERGE_COMMIT_SHA: ${{ inputs.merge-commit-sha || inputs.source-commit-sha }}
+        run: |
+          set -euo pipefail
+          extra_args=()
+          if [[ "$ARTIFACT_ACTION" == "promote_release_digest" ]]; then
+            extra_args+=(--expected-commit "$SOURCE_COMMIT_SHA")
+          fi
+          python3 .github/scripts/release_snapshot.py validate \
+            --snapshot snapshot/release-snapshot.json \
+            --config .github/config/dependency-graph.json \
+            --release-version "$RELEASE_VERSION" \
+            --target-commit-sha "$MERGE_COMMIT_SHA" \
+            "${extra_args[@]}"
 
   promote:
     name: Promote (${{ matrix.item.service }})
@@ -116,4 +185,51 @@ jobs:
             while IFS= read -r line; do
               [[ -n "$line" ]] && echo "  - \`${line}\`"
             done <<< "$PROMOTED_IMAGES"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  promote-snapshot:
+    name: Tag Approved Production Snapshot
+    needs: [resolve, promote]
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install oras CLI (checksum-verified)
+        run: bash .github/scripts/install-oras.sh
+
+      - name: Promote snapshot digest to production tag(s) without re-uploading
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          SNAPSHOT_REPO: ${{ needs.resolve.outputs.snapshot_repo }}
+          SNAPSHOT_DIGEST: ${{ needs.resolve.outputs.snapshot_digest }}
+          RELEASE_COMMIT: ${{ needs.resolve.outputs.release_commit }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
+          TARGET_TAGS: ${{ needs.resolve.outputs.target_snapshot_tags }}
+        run: |
+          set -euo pipefail
+          echo "$GITHUB_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null
+          while IFS= read -r tag; do
+            [[ -z "$tag" ]] && continue
+            oras tag "${SNAPSHOT_REPO}@${SNAPSHOT_DIGEST}" "$tag"
+            resolved="$(oras resolve "${SNAPSHOT_REPO}:${tag}")"
+            if [[ "$resolved" != "$SNAPSHOT_DIGEST" ]]; then
+              echo "::error::Snapshot digest mismatch on '${SNAPSHOT_REPO}:${tag}': expected '${SNAPSHOT_DIGEST}', got '${resolved}'."
+              exit 1
+            fi
+            echo "Promoted snapshot ${SNAPSHOT_REPO}:${tag} -> ${resolved}"
+          done <<< "$TARGET_TAGS"
+
+          {
+            echo "### Promoted Release Snapshot"
+            echo "- Release version: \`${RELEASE_VERSION}\`"
+            echo "- QA-approved release commit: \`${RELEASE_COMMIT}\`"
+            echo "- Immutable snapshot digest: \`${SNAPSHOT_REPO}@${SNAPSHOT_DIGEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"

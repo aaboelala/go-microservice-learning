@@ -28,6 +28,11 @@ on:
         required: false
         type: string
         default: ""
+      commit-sha:
+        description: "Exact commit SHA to tag and record in the manifest (defaults to github.sha)"
+        required: false
+        type: string
+        default: ""
       environment-name:
         description: "GitHub Environment name for deployment protection"
         required: true
@@ -79,7 +84,7 @@ jobs:
           IMAGE_BASENAME: ${{ inputs.image-basename }}
           ARTIFACT_ACTION: ${{ inputs.artifact-action }}
           RELEASE_VERSION: ${{ inputs.release-version }}
-          COMMIT_SHA: ${{ github.sha }}
+          COMMIT_SHA: ${{ inputs.commit-sha || github.sha }}
         run: |
           set -euo pipefail
           owner_lc="${REPO_OWNER,,}"
@@ -174,7 +179,7 @@ jobs:
           IMAGE_DIGEST: ${{ steps.publish.outputs.image-digest }}
           PRIMARY_TAG: ${{ steps.meta.outputs.primary-tag }}
           ARTIFACT_ACTION: ${{ inputs.artifact-action }}
-          COMMIT_SHA: ${{ github.sha }}
+          COMMIT_SHA: ${{ inputs.commit-sha || github.sha }}
           RUN_ID: ${{ github.run_id }}
           REF_NAME: ${{ github.ref_name }}
         run: |
@@ -216,7 +221,7 @@ jobs:
       - name: Upload immutable image manifest artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: image-manifest-${{ inputs.service }}-${{ github.sha }}
+          name: image-manifest-${{ inputs.service }}-${{ inputs.commit-sha || github.sha }}
           path: manifests/manifest-${{ inputs.service }}.json
           retention-days: 90
           if-no-files-found: error

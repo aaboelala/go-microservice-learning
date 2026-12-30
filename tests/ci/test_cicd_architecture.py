@@ -29,6 +29,7 @@ resolver = load_module("resolve_impact_root", SCRIPTS_DIR / "resolve-impact.py")
 proto_sync = load_module("check_proto_sync_root", SCRIPTS_DIR / "check-proto-sync.py")
 event_contract = load_module("check_event_contract_root", SCRIPTS_DIR / "check-event-contract.py")
 manifest_mod = load_module("resolve_release_manifest", SCRIPTS_DIR / "resolve-release-manifest.py")
+snapshot_mod = load_module("release_snapshot", SCRIPTS_DIR / "release_snapshot.py")
 sarif_summary = load_module("print_sarif_summary", SCRIPTS_DIR / "print-sarif-summary.py")
 
 CONFIG = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -300,9 +301,38 @@ class GitFlowPolicyTests(unittest.TestCase):
             ("develop", "release/1.2.0"),
             ("develop", "main"),
             ("feature/", "develop"),
+            ("release/v1.2.0", "main"),
+            ("release/latest", "main"),
+            ("bugfix/x", "release/v1.2.0"),
         ):
             with self.assertRaises(resolver.PlanningError, msg=f"{head} -> {base}"):
                 self.pr(head, base)
+
+    def test_release_push_uses_snapshot_base_sha_and_rejects_non_semver(self):
+        with self.assertRaises(resolver.PlanningError):
+            resolver.classify_event(
+                "push", {"ref": "refs/heads/release/v1.2.0"}, {"GITHUB_REF_NAME": "release/v1.2.0"}, CONFIG
+            )
+        with self.assertRaises(resolver.PlanningError):
+            resolver.classify_event(
+                "push", {"ref": "refs/heads/release/staging"}, {"GITHUB_REF_NAME": "release/staging"}, CONFIG
+            )
+
+        # Concurrency recovery: even if before==SHA_B (dropped pending run), diff runs from snapshot_base==SHA_A!
+        spec = resolver.get_diff_spec(
+            "push",
+            {"ref": "refs/heads/release/1.2.0", "before": SHA_B, "after": "c" * 40},
+            {"GITHUB_REF_NAME": "release/1.2.0", "RELEASE_SNAPSHOT_BASE_SHA": SHA_A},
+        )
+        self.assertEqual(spec, (f"{SHA_A}..{'c' * 40}", "release_snapshot_base"))
+
+        # Initial release with no prior snapshot falls back to full build
+        spec_init = resolver.get_diff_spec(
+            "push",
+            {"ref": "refs/heads/release/1.2.0", "before": SHA_A, "after": SHA_B},
+            {"GITHUB_REF_NAME": "release/1.2.0", "RELEASE_SNAPSHOT_BASE_SHA": ""},
+        )
+        self.assertEqual(spec_init, (None, "no_previous_release_snapshot"))
 
     def test_develop_and_release_pushes_publish_and_run_integration(self):
         dev = resolver.classify_event("push", {"ref": "refs/heads/develop"}, {"GITHUB_REF_NAME": "develop"}, CONFIG)
@@ -584,6 +614,183 @@ class ContractAndManifestTests(unittest.TestCase):
             manifest_mod.resolve_promotion_targets(
                 [good_order], ["order"], expected_sha=SHA_A, allowed_actions={"build_and_publish_hotfix"}
             )
+        with self.assertRaises(manifest_mod.ManifestError):
+            manifest_mod.resolve_promotion_targets([good_order], [], expected_sha=SHA_A)
+
+    def test_select_latest_runs_orders_oldest_first(self):
+        runs = [
+            {"id": 200, "run_number": 5, "run_attempt": 2, "head_sha": SHA_A, "status": "completed", "conclusion": "success"},
+            {"id": 100, "run_number": 5, "run_attempt": 1, "head_sha": SHA_A, "status": "completed", "conclusion": "success"},
+            {"id": 300, "run_number": 6, "run_attempt": 1, "head_sha": SHA_B, "status": "completed", "conclusion": "success"},
+            {"id": 400, "run_number": 7, "run_attempt": 1, "head_sha": SHA_A, "status": "completed", "conclusion": "failure"},
+        ]
+        ordered_runs = manifest_mod.select_latest_runs(runs, SHA_A)
+        self.assertEqual([r["id"] for r in ordered_runs], [100, 200])
+
+    def _svc_manifest(self, service: str, sha: str, digest: str, scan_status: str = "passed"):
+        return {
+            "schema_version": 1,
+            "commit_sha": sha,
+            "ref_name": "release/1.2.0",
+            "artifact_action": "publish_rc_images",
+            "workflow_run_id": f"run-{sha[:6]}",
+            "images": [
+                {
+                    "service": service,
+                    "image": f"ghcr.io/aaboelala/{service}-service",
+                    "tag": f"rc-1.2.0-{sha[:12]}",
+                    "digest": digest,
+                    "scan_status": scan_status,
+                }
+            ],
+        }
+
+    def test_unified_release_snapshot_multi_commit_and_docs_carry_forward(self):
+        order = CONFIG["service_order"]
+        sha_0 = "0" * 39 + "1"
+        sha_a = "a" * 40
+        sha_c = "c" * 40
+        sha_d = "d" * 40
+        sha_merge = "e" * 40
+        d = {
+            "user": "sha256:" + "a" * 64,
+            "product0": "sha256:" + "b" * 64,
+            "productA": "sha256:" + "c" * 64,
+            "order0": "sha256:" + "d" * 64,
+            "orderC": "sha256:" + "e" * 64,
+            "notif0": "sha256:" + "f" * 64,
+            "notifC": "sha256:" + "1" * 64,
+            "snap0": "sha256:" + "2" * 64,
+            "snapA": "sha256:" + "3" * 64,
+            "snapC": "sha256:" + "4" * 64,
+        }
+
+        # 1. Initial release push builds all 4 services
+        snap0 = snapshot_mod.assemble_snapshot(
+            None,
+            "",
+            [
+                self._svc_manifest("user", sha_0, d["user"]),
+                self._svc_manifest("product", sha_0, d["product0"]),
+                self._svc_manifest("order", sha_0, d["order0"]),
+                self._svc_manifest("notification", sha_0, d["notif0"]),
+            ],
+            release_version="1.2.0",
+            release_commit=sha_0,
+            service_order=order,
+        )
+        self.assertEqual(set(snap0["images"].keys()), set(order))
+
+        # 2. Commit A updates product only; other 3 carry forward unchanged
+        snap_a = snapshot_mod.assemble_snapshot(
+            snap0,
+            d["snap0"],
+            [self._svc_manifest("product", sha_a, d["productA"])],
+            release_version="1.2.0",
+            release_commit=sha_a,
+            service_order=order,
+        )
+        self.assertEqual(snap_a["previous_snapshot_digest"], d["snap0"])
+        self.assertEqual(snap_a["images"]["product"]["digest"], d["productA"])
+        self.assertEqual(snap_a["images"]["product"]["source_commit"], sha_a)
+        self.assertEqual(snap_a["images"]["user"]["digest"], d["user"])
+        self.assertEqual(snap_a["images"]["user"]["source_commit"], sha_0)
+
+        # 3. Commit C (after dropped pending B) updates order + notification
+        snap_c = snapshot_mod.assemble_snapshot(
+            snap_a,
+            d["snapA"],
+            [
+                self._svc_manifest("order", sha_c, d["orderC"]),
+                self._svc_manifest("notification", sha_c, d["notifC"]),
+            ],
+            release_version="1.2.0",
+            release_commit=sha_c,
+            service_order=order,
+        )
+        self.assertEqual(snap_c["images"]["product"]["digest"], d["productA"])
+        self.assertEqual(snap_c["images"]["order"]["digest"], d["orderC"])
+        self.assertEqual(snap_c["images"]["notification"]["digest"], d["notifC"])
+
+        # 4. Commit D is docs-only: carries forward all 4 digests identically
+        snap_d = snapshot_mod.assemble_snapshot(
+            snap_c,
+            d["snapC"],
+            [],
+            release_version="1.2.0",
+            release_commit=sha_d,
+            service_order=order,
+        )
+        self.assertEqual(snap_d["release_commit"], sha_d)
+        self.assertEqual(snap_d["images"], snap_c["images"])
+
+        # 5. Promotion binds prod-<merge_sha12> and v1.2.0 to exact tested digests
+        promos = snapshot_mod.snapshot_to_promotions(
+            snap_d,
+            release_version="1.2.0",
+            commit_sha=sha_merge,
+            service_order=order,
+        )
+        self.assertEqual([p["service"] for p in promos], order)
+        by_svc = {p["service"]: p for p in promos}
+        self.assertEqual(by_svc["product"]["source_digest"], d["productA"])
+        self.assertEqual(by_svc["order"]["source_digest"], d["orderC"])
+        self.assertEqual(by_svc["notification"]["source_digest"], d["notifC"])
+        self.assertIn(f":prod-{sha_merge[:12]}", by_svc["order"]["target_images"])
+        self.assertIn(":v1.2.0", by_svc["order"]["target_images"])
+
+    def test_release_snapshot_fails_closed_on_incomplete_or_mismatched_data(self):
+        order = CONFIG["service_order"]
+        sha_0 = "0" * 39 + "1"
+        sha_bad = "f" * 40
+        digest = "sha256:" + "a" * 64
+
+        # Missing services on initial snapshot
+        with self.assertRaises(snapshot_mod.SnapshotError):
+            snapshot_mod.assemble_snapshot(
+                None,
+                "",
+                [self._svc_manifest("user", sha_0, digest)],
+                release_version="1.2.0",
+                release_commit=sha_0,
+                service_order=order,
+            )
+
+        # Failed Trivy scan
+        with self.assertRaises(snapshot_mod.SnapshotError):
+            snapshot_mod.assemble_snapshot(
+                None,
+                "",
+                [
+                    self._svc_manifest("user", sha_0, digest, scan_status="failed"),
+                    self._svc_manifest("product", sha_0, digest),
+                    self._svc_manifest("order", sha_0, digest),
+                    self._svc_manifest("notification", sha_0, digest),
+                ],
+                release_version="1.2.0",
+                release_commit=sha_0,
+                service_order=order,
+            )
+
+        valid_snap = snapshot_mod.assemble_snapshot(
+            None,
+            "",
+            [self._svc_manifest(s, sha_0, digest) for s in order],
+            release_version="1.2.0",
+            release_commit=sha_0,
+            service_order=order,
+        )
+        # Version mismatch
+        with self.assertRaises(snapshot_mod.SnapshotError):
+            snapshot_mod.validate_snapshot(valid_snap, required_services=order, expected_version="1.2.1")
+        # Commit provenance mismatch
+        with self.assertRaises(snapshot_mod.SnapshotError):
+            snapshot_mod.validate_snapshot(valid_snap, required_services=order, expected_commit=sha_bad)
+        # Non-SemVer release version
+        with self.assertRaises(snapshot_mod.SnapshotError):
+            snapshot_mod.assemble_snapshot(
+                valid_snap, digest, [], release_version="v1.2.0", release_commit=sha_0, service_order=order
+            )
 
 
 class WorkflowSecurityAndContractTests(unittest.TestCase):
@@ -690,6 +897,20 @@ class WorkflowSecurityAndContractTests(unittest.TestCase):
         self.assertIn("merged == true", promo_if)
         self.assertIn("release/", promo_if)
         self.assertIn("ref_type == 'tag'", promo_if)
+
+        # Verify atomic snapshot assembly job & least-privilege promote resolver
+        asm = orch["jobs"]["assemble-release-snapshot"]
+        self.assertEqual(asm["needs"], ["plan", "required", "build-publish"])
+        self.assertIn("needs.build-publish.result == 'success'", asm["if"])
+        self.assertIn("needs.required.result == 'success'", asm["if"])
+        self.assertEqual(asm["permissions"], {"contents": "read", "packages": "write", "actions": "read"})
+
+        promo_wf = yaml.safe_load((WORKFLOWS_DIR / "promote-release.yml").read_text(encoding="utf-8"))
+        self.assertEqual(promo_wf["jobs"]["resolve"]["permissions"], {"contents": "read", "packages": "read"})
+        promo_pull_script = promo_wf["jobs"]["resolve"]["steps"][2]["run"]
+        self.assertNotIn("rc-${RELEASE_VERSION}-latest", promo_pull_script)
+        self.assertIn("rc-${RELEASE_VERSION}-${src_short}", promo_pull_script)
+        self.assertIn("prod-${src_short}", promo_pull_script)
 
     def test_reusable_workflow_callers_and_outputs_stay_in_sync(self):
         orch = yaml.safe_load((WORKFLOWS_DIR / "orchestrator.yml").read_text(encoding="utf-8"))

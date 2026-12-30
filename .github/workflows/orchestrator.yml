@@ -90,6 +90,9 @@ jobs:
   plan:
     name: Resolve Branch Policy and Dependency Impact
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
     outputs:
       policy: ${{ steps.resolve.outputs.policy }}
       artifact_action: ${{ steps.resolve.outputs.artifact_action }}
@@ -128,6 +131,44 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Install oras for Release Snapshot diff-base lookup
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/') }}
+        run: bash .github/scripts/install-oras.sh
+
+      - name: Fetch last Release Snapshot base SHA (recovers dropped pending runs)
+        id: snapshot_base
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/') }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          owner_lc="${REPO_OWNER,,}"
+          release_version="${REF_NAME#release/}"
+          if [[ ! "$release_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "base_sha=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          snapshot_ref="ghcr.io/${owner_lc}/release-manifests:rc-${release_version}-latest"
+          echo "$GITHUB_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null
+          if ! resolve_err="$(oras resolve "$snapshot_ref" 2>&1)"; then
+            if echo "$resolve_err" | grep -qiE "not found|MANIFEST_UNKNOWN|NAME_UNKNOWN|404"; then
+              echo "No previous snapshot at ${snapshot_ref}; initial release will build all services."
+              echo "base_sha=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::Failed to query previous Release Snapshot '${snapshot_ref}': ${resolve_err}"
+            exit 1
+          fi
+          mkdir -p prev_snapshot
+          oras pull -o prev_snapshot "$snapshot_ref"
+          python3 .github/scripts/release_snapshot.py diff-base \
+            --snapshot prev_snapshot/release-snapshot.json \
+            --config .github/config/dependency-graph.json \
+            --release-version "$release_version"
+
       - name: Resolve orchestration plan
         id: resolve
         env:
@@ -138,6 +179,7 @@ jobs:
           GITHUB_REF_TYPE: ${{ github.ref_type }}
           GITHUB_HEAD_REF: ${{ github.head_ref }}
           GITHUB_BASE_REF: ${{ github.base_ref }}
+          RELEASE_SNAPSHOT_BASE_SHA: ${{ steps.snapshot_base.outputs.base_sha }}
           IMPACT_CONFIG: .github/config/dependency-graph.json
         run: python3 .github/scripts/resolve-impact.py
 
@@ -385,6 +427,11 @@ jobs:
       image-basename: ${{ matrix.target.image_name }}
       artifact-action: ${{ needs.plan.outputs.artifact_action }}
       release-version: ${{ needs.plan.outputs.release_version }}
+      commit-sha: >-
+        ${{
+          github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha
+          || github.sha
+        }}
       environment-name: >-
         ${{
           needs.plan.outputs.artifact_action == 'publish_dev_images' && 'development'
@@ -392,6 +439,134 @@ jobs:
           || 'production'
         }}
       buildkit-cache-enabled: ${{ vars.BUILDKIT_CACHE_ENABLED == 'true' && 'true' || 'false' }}
+
+  # Atomic Unified Release Snapshot assembly on release/* pushes.
+  # Runs ONLY after required checks pass and all affected service builds succeed
+  # (or were skipped because no service images changed). Never writes a partial snapshot.
+  assemble-release-snapshot:
+    name: Assemble & Publish Release Snapshot
+    needs: [plan, required, build-publish]
+    if: >-
+      always()
+      && needs.plan.result == 'success'
+      && needs.required.result == 'success'
+      && needs.plan.outputs.ignored != 'true'
+      && github.event_name == 'push'
+      && startsWith(github.ref, 'refs/heads/release/')
+      && needs.plan.outputs.artifact_action == 'publish_rc_images'
+      && (
+        needs.build-publish.result == 'success'
+        || (needs.build-publish.result == 'skipped' && needs.plan.outputs.image_targets == '[]')
+      )
+    runs-on: ubuntu-latest
+    environment: release-candidate
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    steps:
+      - name: Checkout scripts and dependency graph
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install oras CLI (checksum-verified)
+        run: bash .github/scripts/install-oras.sh
+
+      - name: Download per-service RC manifests from current run
+        if: ${{ needs.plan.outputs.image_targets != '[]' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: image-manifest-*-${{ github.sha }}
+          path: new_manifests
+          merge-multiple: true
+
+      - name: Assemble, verify, and publish immutable Release Snapshot to GHCR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          owner_lc="${REPO_OWNER,,}"
+          snapshot_repo="ghcr.io/${owner_lc}/release-manifests"
+          short_sha="${RELEASE_COMMIT:0:12}"
+          latest_ref="${snapshot_repo}:rc-${RELEASE_VERSION}-latest"
+          commit_tag="rc-${RELEASE_VERSION}-${short_sha}"
+          commit_ref="${snapshot_repo}:${commit_tag}"
+
+          echo "$GITHUB_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null
+
+          prev_args=()
+          if prev_digest="$(oras resolve "$latest_ref" 2>&1)"; then
+            mkdir -p prev_snapshot
+            oras pull -o prev_snapshot "${snapshot_repo}@${prev_digest}"
+            prev_args=(--previous-snapshot prev_snapshot/release-snapshot.json --previous-digest "$prev_digest")
+          elif echo "$prev_digest" | grep -qiE "not found|MANIFEST_UNKNOWN|NAME_UNKNOWN|404"; then
+            echo "No previous snapshot found at ${latest_ref}; assembling initial snapshot."
+          else
+            echo "::error::Failed to query previous snapshot '${latest_ref}': ${prev_digest}"
+            exit 1
+          fi
+
+          manifest_args=()
+          if [[ -d new_manifests ]]; then
+            manifest_args=(--manifest-dir new_manifests)
+          fi
+
+          mkdir -p out_snapshot
+          python3 .github/scripts/release_snapshot.py assemble \
+            --config .github/config/dependency-graph.json \
+            --release-version "$RELEASE_VERSION" \
+            --release-commit "$RELEASE_COMMIT" \
+            --output out_snapshot/release-snapshot.json \
+            "${prev_args[@]}" \
+            "${manifest_args[@]}"
+
+          # Immutability guard: never overwrite an existing commit-bound snapshot with different content.
+          if existing_digest="$(oras resolve "$commit_ref" 2>&1)"; then
+            echo "Snapshot tag '${commit_ref}' already exists at ${existing_digest}; verifying equality."
+            mkdir -p existing_snapshot
+            oras pull -o existing_snapshot "${snapshot_repo}@${existing_digest}"
+            if ! cmp -s existing_snapshot/release-snapshot.json out_snapshot/release-snapshot.json; then
+              echo "::error::Refusing to overwrite immutable snapshot '${commit_ref}' with different content."
+              exit 1
+            fi
+            new_digest="$existing_digest"
+          elif echo "$existing_digest" | grep -qiE "not found|MANIFEST_UNKNOWN|NAME_UNKNOWN|404"; then
+            (
+              cd out_snapshot
+              oras push \
+                --artifact-type application/vnd.go-service.release-snapshot.v1+json \
+                "$commit_ref" \
+                release-snapshot.json:application/json
+            )
+            new_digest="$(oras resolve "$commit_ref")"
+          else
+            echo "::error::Failed to verify immutability of '${commit_ref}': ${existing_digest}"
+            exit 1
+          fi
+
+          # Move mutable assembly pointer ONLY after the immutable commit snapshot is safely stored.
+          oras tag "${snapshot_repo}@${new_digest}" "rc-${RELEASE_VERSION}-latest"
+
+          {
+            echo "### Published Release Snapshot (\`release/${RELEASE_VERSION}\`)"
+            echo "- Release commit: \`${RELEASE_COMMIT}\`"
+            echo "- Immutable snapshot: \`${commit_ref}\`"
+            echo "- Snapshot digest: \`${snapshot_repo}@${new_digest}\`"
+            echo "- Assembly pointer updated: \`rc-${RELEASE_VERSION}-latest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Release Snapshot copy (90-day UI artifact)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-snapshot-${{ needs.plan.outputs.release_version }}-${{ github.sha }}
+          path: out_snapshot/release-snapshot.json
+          retention-days: 90
+          if-no-files-found: error
 
   # Release digest promotion (NO REBUILD).
   # Only runs on merged release/* -> main PRs or strict vMAJOR.MINOR.PATCH tag pushes.
@@ -412,14 +587,17 @@ jobs:
     permissions:
       contents: read
       packages: write
-      actions: read
     uses: ./.github/workflows/promote-release.yml
     with:
       artifact-action: ${{ needs.plan.outputs.artifact_action }}
       release-version: ${{ needs.plan.outputs.release_version }}
-      required-services-json: ${{ needs.plan.outputs.image_services }}
       source-commit-sha: >-
         ${{
           github.event_name == 'pull_request' && github.event.pull_request.head.sha
+          || github.sha
+        }}
+      merge-commit-sha: >-
+        ${{
+          github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha
           || github.sha
         }}

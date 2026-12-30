@@ -17,6 +17,8 @@ from typing import Any
 
 ZERO_SHA_PREFIX = "0000000000000000000000000000000000000000"
 SEMVER_TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+RELEASE_SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 ALLOWED_RUNTIMES = {"go", "python"}
 PUBLISH_ACTIONS = {
     "publish_dev_images",
@@ -172,6 +174,16 @@ def target_matches(target: str, allowed: str) -> bool:
     return False
 
 
+def validate_release_version(branch: str) -> str:
+    """Extract and validate strict SemVer MAJOR.MINOR.PATCH from release/* branches."""
+    version = branch.removeprefix("release/")
+    if not RELEASE_SEMVER_RE.match(version):
+        raise PlanningError(
+            f"Invalid release branch '{branch}'. Expected 'release/MAJOR.MINOR.PATCH' without 'v' prefix (e.g. 'release/1.2.0')."
+        )
+    return version
+
+
 def validate_pr_direction(head: str, base: str, config: dict[str, Any]) -> None:
     kind = branch_kind(head)
     if kind is None:
@@ -211,6 +223,10 @@ def classify_event(
             }
 
         validate_pr_direction(head, base, config)
+        if branch_kind(head) == "release":
+            validate_release_version(head)
+        if base.startswith("release/") and len(base) > len("release/"):
+            validate_release_version(base)
 
         if action == "closed" and merged:
             source_kind = branch_kind(head)
@@ -220,7 +236,7 @@ def classify_event(
                     "artifact_action": "promote_release_digest",
                     "source_branch": head,
                     "target_branch": base,
-                    "release_version": head.removeprefix("release/"),
+                    "release_version": validate_release_version(head),
                     "run_integration": False,
                     "run_pr_image_scan": False,
                     "ignored": False,
@@ -325,7 +341,7 @@ def classify_event(
                 "artifact_action": "publish_rc_images",
                 "source_branch": branch,
                 "target_branch": "",
-                "release_version": branch.removeprefix("release/"),
+                "release_version": validate_release_version(branch),
                 "run_integration": True,
                 "run_pr_image_scan": False,
                 "ignored": False,
@@ -405,6 +421,19 @@ def get_diff_spec(event_name: str, payload: dict[str, Any], env: dict[str, str] 
             return None, "version_tag_promotion"
         before = payload.get("before", "")
         after = payload.get("after", "")
+        branch = env.get("GITHUB_REF_NAME", "") or raw_ref.removeprefix("refs/heads/")
+        if branch.startswith("release/") and len(branch) > len("release/"):
+            snapshot_base = env.get("RELEASE_SNAPSHOT_BASE_SHA", "").strip()
+            if snapshot_base:
+                if not SHA_RE.match(snapshot_base):
+                    return None, "invalid_release_snapshot_base_sha"
+                if not after:
+                    return None, "missing_push_after_sha"
+                if snapshot_base == after:
+                    return "", "snapshot_already_at_head"
+                return f"{snapshot_base}..{after}", "release_snapshot_base"
+            # No previous snapshot exists yet (initial RC or recovery): build full set.
+            return None, "no_previous_release_snapshot"
         if not after or before.startswith(ZERO_SHA_PREFIX):
             return None, "initial_or_missing_push_sha"
         return f"{before}..{after}", "push"
@@ -701,19 +730,14 @@ def main() -> int:
             impact = resolve_paths([], config)
             impact["reason"] = "This event is intentionally handled by another event or requires no work."
         elif decision["artifact_action"] in {"promote_release_digest", "promote_version_tag"}:
-            # Promotion never rebuilds. Diff still informs which services were touched
-            # on release/* -> main; for version tags we inspect manifests for all services.
-            revision, diff_mode = get_diff_spec(event_name, payload, env)
-            if revision is None:
-                impact = resolve_paths([], config, force_full=True)
-                impact["reason"] = f"Promotion manifest lookup ({diff_mode}); all services checked against recorded digests."
-            else:
-                try:
-                    changed = read_changed_paths(revision)
-                    impact = resolve_paths(changed, config)
-                except (subprocess.CalledProcessError, OSError) as exc:
-                    impact = resolve_paths([], config, force_full=True)
-                    impact["reason"] = f"Safe fallback for promotion lookup: git diff failed ({exc}); checking all services."
+            # Release and tag promotions consume the unified immutable Release Snapshot
+            # containing ALL services in `service_order` (never diff-derived subsets).
+            all_services = list(config["service_order"])
+            impact = resolve_paths([], config, force_full=True)
+            impact["reason"] = (
+                f"Unified release promotion ({decision['artifact_action']}): "
+                f"all services ({', '.join(all_services)}) resolved from immutable Release Snapshot."
+            )
         else:
             revision, diff_mode = get_diff_spec(event_name, payload, env)
             if revision == "":

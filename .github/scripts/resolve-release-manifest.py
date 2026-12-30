@@ -101,7 +101,9 @@ def resolve_promotion_targets(
             by_service[entry["service"]] = {**entry, "source_commit": validated["commit_sha"]}
 
     if not required_services:
-        required_services = sorted(by_service.keys())
+        raise ManifestError(
+            "required_services must not be empty; refusing implicit promotion of discovered manifests."
+        )
 
     missing = [svc for svc in required_services if svc not in by_service]
     if missing:
@@ -134,10 +136,18 @@ def resolve_promotion_targets(
     return results
 
 
+def select_latest_runs(runs: list[dict[str, Any]], head_sha: str) -> list[dict[str, Any]]:
+    """Filter successful runs for head_sha and return them oldest-first so newest overwrites oldest."""
+    matching = [
+        run for run in runs if run.get("head_sha") == head_sha and run.get("status") == "completed" and run.get("conclusion") == "success"
+    ]
+    return sorted(matching, key=lambda r: (int(r.get("run_number", 0)), int(r.get("run_attempt", 0)), int(r.get("id", 0))))
+
+
 def fetch_artifacts_from_github(
     repo: str, head_sha: str, token: str, artifact_prefix: str
 ) -> list[dict[str, Any]]:
-    """Download manifest artifacts from successful workflow runs for head_sha."""
+    """Download manifest artifacts from successful workflow runs for head_sha (oldest -> newest)."""
     headers = {
         "Accept": "application/vnd.github+json",
         "Authorization": f"Bearer {token}",
@@ -149,13 +159,19 @@ def fetch_artifacts_from_github(
         with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.read()
 
-    runs_url = f"https://api.github.com/repos/{repo}/actions/runs?head_sha={head_sha}&status=success&per_page=20"
-    runs_data = json.loads(api_get(runs_url).decode("utf-8"))
-    manifests: list[dict[str, Any]] = []
+    all_runs: list[dict[str, Any]] = []
+    for page in range(1, 6):
+        runs_url = f"https://api.github.com/repos/{repo}/actions/runs?head_sha={head_sha}&status=success&per_page=100&page={page}"
+        runs_data = json.loads(api_get(runs_url).decode("utf-8"))
+        batch = runs_data.get("workflow_runs", [])
+        if not batch:
+            break
+        all_runs.extend(batch)
+        if len(batch) < 100:
+            break
 
-    for run in runs_data.get("workflow_runs", []):
-        if run.get("head_sha") != head_sha:
-            continue
+    manifests: list[dict[str, Any]] = []
+    for run in select_latest_runs(all_runs, head_sha):
         artifacts_data = json.loads(api_get(run["artifacts_url"]).decode("utf-8"))
         for art in artifacts_data.get("artifacts", []):
             name = art.get("name", "")
